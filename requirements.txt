@@ -1,7 +1,3 @@
 fastapi
 uvicorn
-sqlalchemy
-sqlcipher3
-pydantic
 python-multipart
-jinja2
