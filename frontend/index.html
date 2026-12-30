@@ -7,31 +7,86 @@
     body { background: #0d1117; color: #c9d1d9; font-family: system-ui, monospace; margin: 0; }
     .sidebar { width: 220px; background: #161b22; height: 100vh; position: fixed; padding: 20px; }
     .main { margin-left: 240px; padding: 20px; }
-    .lock-screen { text-align: center; margin-top: 20vh; }
-    input, button { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; padding: 10px; margin: 5px; }
+    .dropzone { border: 2px dashed #30363d; padding: 40px; text-align: center; margin: 20px 0; background: #161b22; cursor: pointer; }
+    .dropzone.dragover { border-color: #58a6ff; background: #1c2128; }
+    .note { background: #21262d; padding: 10px; margin: 8px 0; border-left: 3px solid #f85149; }
+    .note.duplicate { border-left-color: #d29922; }
+    .note.failed { border-left-color: #f85149; }
+    button, input { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; padding: 8px 12px; margin: 4px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #30363d; }
   </style>
 </head>
 <body>
   <div class="sidebar">
     <h2>VaultCrack</h2>
     <div>Vault</div>
+    <div>Drop & Clean</div>
+    <div>Notes</div>
     <div>Jobs</div>
     <div>Map</div>
-    <div>Plugins</div>
-    <div>Wordlists</div>
   </div>
   <div class="main">
-    <div class="lock-screen">
-      <h1>Vault Locked</h1>
-      <p>Enter password to unlock</p>
-      <input type="password" id="pw" placeholder="Password">
-      <button onclick="unlock()">Unlock</button>
+    <h1>Drop & Clean</h1>
+    <div class="dropzone" id="dropzone">
+      Drop PCAP / handshake files here<br>or click to select
+      <input type="file" id="fileInput" multiple accept=".pcap,.pcapng,.cap" style="display:none">
     </div>
+    <button onclick="loadNotes()">Refresh Notes</button>
+    <button onclick="loadCaptures()">Show Captures</button>
+
+    <h2>Recent Notes</h2>
+    <div id="notes"></div>
+
+    <h2>Captures (best versions)</h2>
+    <div id="captures"></div>
   </div>
+
   <script>
-    function unlock() {
-      document.querySelector('.lock-screen').innerHTML = '<h1>Vault Unlocked</h1><p>Core UI coming next...</p>';
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+
+    dropzone.onclick = () => fileInput.click();
+    dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add('dragover'); };
+    dropzone.ondragleave = () => dropzone.classList.remove('dragover');
+    dropzone.ondrop = (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      uploadFiles(e.dataTransfer.files);
+    };
+    fileInput.onchange = () => uploadFiles(fileInput.files);
+
+    async function uploadFiles(files) {
+      const form = new FormData();
+      for (let f of files) form.append('files', f);
+      const res = await fetch('/api/drop', { method: 'POST', body: form });
+      const data = await res.json();
+      alert(`Processed ${data.processed} files. Notes added: ${data.notes_added}`);
+      loadNotes();
+      loadCaptures();
     }
+
+    async function loadNotes() {
+      const res = await fetch('/api/notes');
+      const data = await res.json();
+      const div = document.getElementById('notes');
+      div.innerHTML = data.notes.map(n => 
+        `<div class="note ${n.type}">${n.message} <small>(${n.timestamp})</small></div>`
+      ).join('') || '<p>No notes yet</p>';
+    }
+
+    async function loadCaptures() {
+      const res = await fetch('/api/captures');
+      const data = await res.json();
+      const div = document.getElementById('captures');
+      if (!data.captures.length) { div.innerHTML = '<p>No captures yet</p>'; return; }
+      div.innerHTML = '<table><tr><th>File</th><th>ESSID</th><th>BSSID</th><th>Tag</th></tr>' +
+        data.captures.map(c => `<tr><td>${c.filename}</td><td>${c.essid||''}</td><td>${c.bssid||''}</td><td>${c.tag||''}</td></tr>`).join('') +
+        '</table>';
+    }
+
+    loadNotes();
+    loadCaptures();
   </script>
 </body>
 </html>
