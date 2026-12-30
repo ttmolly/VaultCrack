@@ -12,6 +12,7 @@ Local desktop-style tool for organizing and managing Wi-Fi packet captures and h
 - Simple plugin system (BSSID / ESSID metadata)
 - Clean dark UI
 - **Notes & Insights panel** with useful stats and scores
+- **Drop & Clean area** that processes files, removes duplicates, and tags the best version
 
 ## Notes & Insights
 A dedicated Notes section that automatically tracks and scores useful information:
@@ -23,6 +24,13 @@ A dedicated Notes section that automatically tracks and scores useful informatio
 - **Per-handshake notes** — free-text notes + automatic tags (cracked / still running / high priority)
 - **Quick insights** — auto-generated highlights like “Top 3 wordlists this month”, “Most cracked ESSID prefix”, “Longest running uncracked handshake”
 - **Export** — copy stats or notes as text/CSV for your own records
+
+### Drop & Clean Area
+Drop PCAPs or handshake files into a dedicated area and it will:
+- Run them through hcxpcapngtool and separate valid full hashes from failed/incomplete ones
+- Add the failed ones to Notes with a clear reason
+- Detect duplicates (same BSSID + ESSID) and automatically pick the best one (full valid hash)
+- Tag the best version and keep the duplicates visible in Notes so you can still review them
 
 All notes and scores stay inside the encrypted vault and update as jobs finish.
 
