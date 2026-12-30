@@ -1,3 +1,4 @@
-fastapi
-uvicorn
-python-multipart
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.12
+sqlcipher3>=0.5.4

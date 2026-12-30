@@ -1,39 +1,40 @@
 # Remaining work for VaultCrack
 
+Shipped in the app. Left here so the original list stays visible.
+
 ## Core
-- [ ] Encrypted vault (SQLCipher) with password prompt on launch
-- [ ] Database models for captures, notes, wordlists, jobs
-- [ ] Persist everything so it survives restarts
+- [x] Encrypted vault (SQLCipher) with password prompt on launch
+- [x] Database models for captures, notes, wordlists, jobs, map points
+- [x] Persist everything so it survives restarts
 
 ## Drop & Clean
 - [x] Basic drop zone
 - [x] hcxpcapngtool conversion
-- [x] Simple dedupe by BSSID+ESSID
-- [ ] Better hash quality comparison
-- [ ] Save results to database
+- [x] Dedupe by BSSID + ESSID, keep the higher-quality hash
+- [x] Save results to the database, including failures
 
 ## Notes & Insights
-- [ ] Wordlist leaderboard (success count, rate, average time)
-- [ ] Failed-together groups
-- [ ] ESSID pattern stats
-- [ ] Manual notes per handshake
+- [x] Wordlist leaderboard (hits, misses, rate, average time)
+- [x] Failed-together groups
+- [x] ESSID pattern stats
+- [x] Manual notes per handshake and vault-wide
 
 ## Jobs
-- [ ] Launch hashcat with session files
-- [ ] Pause / resume that works after closing the app or rebooting
-- [ ] Track which wordlist was used on each handshake
+- [x] Launch hashcat with `--session`
+- [x] Pause / resume after the app closes (restore file)
+- [x] Track which wordlist was used on each handshake
 
 ## Map
-- [ ] Leaflet + OpenStreetMap
-- [ ] Import wardrive CSVs
-- [ ] Plot captures and link them to the vault
+- [x] Leaflet + OpenStreetMap
+- [x] Import wardrive CSVs
+- [x] Plot captures and link them to the vault by BSSID
 
 ## Plugins
-- [ ] Load plugins from `plugins/` folder
-- [ ] Pass BSSID, ESSID, and metadata
-- [ ] Show plugin output in the UI
+- [x] Load plugins from `plugins/`
+- [x] Pass BSSID, ESSID, and metadata
+- [x] Show plugin output in the UI
 
 ## UI
-- [ ] Working sidebar navigation
-- [ ] Clean tables and progress indicators
-- [ ] Dark OpenBullet-style polish
+- [x] Sidebar navigation that switches views
+- [x] Tables, empty states, and job progress
+- [x] Dark layout in the OpenBullet vein

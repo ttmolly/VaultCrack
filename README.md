@@ -1,58 +1,75 @@
 # VaultCrack
 
-Local desktop-style tool for organizing and managing Wi-Fi packet captures and handshake files.
+Local tool for organizing Wi-Fi captures you already have. It keeps one encrypted vault, cleans duplicates, tracks which wordlists have been tried, and can launch hashcat with a session file so a job can resume after the app closes.
 
-It helps you keep captures clean, track what has been tried, resume work after restarts, and see useful stats — all in one place with a dark, clean UI.
+It does **not** capture traffic, deauthenticate clients, or inject frames. It only organizes files and, when you ask, calls `hcxpcapngtool` and `hashcat` on disk.
 
-## What it is
-VaultCrack is a local management tool for people who collect WPA handshakes (from their own networks or authorized testing). It does **not** perform attacks itself. It organizes files, converts them with external tools (hcxtools), tracks progress, and can launch hashcat jobs that can be paused and resumed.
+Only use it on networks you own or have permission to test.
 
-## Current Status
-This is a **frame / skeleton**. The Drop & Clean area works. Everything else is structured but not fully implemented yet.
+## What works
 
-## Features (planned)
-- Password-protected encrypted vault (SQLCipher)
-- Drop & Clean area (PCAP → hcxpcapngtool, dedupe, tag best version, log failures)
-- Notes & Insights (wordlist scores, failed groups, ESSID patterns, manual notes)
-- Wordlist management (drop files or set paths, track which have been tried)
-- Resume-capable job runner (hashcat sessions that survive app close / reboot)
-- Map view (Leaflet + OpenStreetMap, import wardrive CSVs, overlay captures)
-- Plugin system (plugins receive BSSID, ESSID, and other metadata)
-- Clean dark OpenBullet-style UI with sidebar navigation
-
-## What still needs to be done
-- [ ] Replace in-memory storage with encrypted SQLite (SQLCipher) + password unlock on launch
-- [ ] Persist captures, notes, tags, and job history to the database
-- [ ] Wordlist management page (add/remove, set path, track attempts per handshake)
-- [ ] Job runner that starts hashcat with `--session` and can restore after restart
-- [ ] Map page with Leaflet + OpenStreetMap and CSV import
-- [ ] Plugin loader (simple Python modules that receive handshake metadata)
-- [ ] Full UI polish (sidebar navigation that actually switches views, better tables, progress)
-- [ ] Error handling, logging, and progress callbacks so the UI stays responsive
-- [ ] Proper project structure and comments so it’s easy to extend
+- Password unlock. The database is SQLCipher. A wrong password does not decrypt it.
+- Drop & clean: pcap/pcapng/cap through `hcxpcapngtool`, or a ready `.hc22000` file. Same BSSID + ESSID collapses to the stronger hash. Failures and duplicates land in Notes.
+- Notes and a small insight board (ESSID patterns, wordlist hit rate, lists that failed together).
+- Wordlists: upload a file or register a path. Line counts run in the background. Each job records an attempt against the handshake.
+- Jobs: one hashcat at a time, mode 22000, dictionary only, `--session` restore files under `vault/sessions/`. Pause sends SIGINT so hashcat can write the restore file. After a restart the job shows as Interrupted and Resume continues it.
+- Map: Leaflet + OpenStreetMap. Import a WiGLE CSV or a file with `bssid,essid,lat,lon`. Points with a matching BSSID are linked onto the capture.
+- Plugins: any `plugins/*.py` with `process(handshake) -> dict`. See `plugins/example_plugin.py`.
 
 ## Requirements
-- Python 3.10+
-- hashcat
-- hcxtools (`hcxpcapngtool`)
 
-## Quick Start
+- Python 3.10+
+- Optional: `hcxpcapngtool` (pcap conversion) and `hashcat` (jobs). The UI still runs without them and records a clear failure when a step needs a missing tool.
+
+`sqlcipher3` ships its own SQLCipher build, so you do not need a system SQLCipher library.
+
+## Quick start
+
 ```bash
 git clone https://github.com/ttmolly/VaultCrack.git
 cd VaultCrack
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-python backend/main.py
+python -m backend.main
 ```
 
 Open http://127.0.0.1:8080
 
-## Project Layout
-- `backend/` — FastAPI app
-- `frontend/` — UI
-- `plugins/` — drop-in plugins
-- `docs/` — ideas and notes
-- `uploads/`, `notes/`, `vault/` — runtime folders (created on start)
+The first screen creates the vault. After that, the same password unlocks it. Lock from the sidebar when you are done. The passphrase is not written to the log.
 
-Only use this on networks you own or have permission to test.
+Set `VAULTCRACK_HOST` and `VAULTCRACK_PORT` if you need something other than `127.0.0.1:8080`.
+
+## Jobs and resume
+
+1. Import a handshake and add a wordlist.
+2. Start a job. VaultCrack runs `hashcat -m 22000 -a 0` with `--session`.
+3. Pause, or quit the app. The `.restore` file stays in `vault/sessions/`.
+4. Unlock again and press Resume. That runs `hashcat --restore` in the same directory.
+
+Only one hashcat process runs at a time. Extra jobs stay queued. Nothing is bundled as a wordlist.
+
+## Map
+
+Import a CSV. WiGLE's download format (the `WigleWifi-` preamble plus `CurrentLatitude`) and a plain `bssid,essid,lat,lon,signal` header both work. Vault captures that already have coordinates are drawn in brass. Wardrive rows are drawn in grey. Tiles are OpenStreetMap.
+
+## Plugins
+
+Put a Python file in `plugins/`. It needs a `process(handshake)` function. The dict includes `bssid`, `essid`, `filename`, `tag`, `hash`, `quality`, `hash_type`, `lat`, `lon`, `signal`, and `notes`. Return a dict; `note` is shown in the log. A broken plugin is reported and skipped.
+
+## Layout
+
+- `backend/` — FastAPI app, SQLCipher vault, cleaner, job runner, plugins, map import
+- `frontend/` — UI (Leaflet is vendored under `frontend/vendor/leaflet/`)
+- `plugins/` — drop-in modules
+- `uploads/`, `wordlists/`, `vault/` — created at runtime, not committed. `vault/vault.db` is the encrypted database.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests
+```
+
+## Fonts and map library
+
+IBM Plex is embedded for the UI and licensed under the SIL Open Font License. See `frontend/fonts/OFL.txt`. Leaflet 1.9.4 is BSD-2-Clause.

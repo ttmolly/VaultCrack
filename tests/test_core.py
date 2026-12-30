@@ -1,0 +1,158 @@
+"""Unit tests that do not need hashcat or hcxpcapngtool."""
+
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HOME = tempfile.mkdtemp(prefix="vaultcrack-test-")
+os.environ["VAULTCRACK_HOME"] = HOME
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.cleaner import ingest_many
+from backend.errors import VaultError
+from backend.hashcat_status import parse_status_line
+from backend.hashparse import parse_hash_line, score_quality
+from backend.paths import UPLOADS, VAULT_DIR, WORDLISTS, ensure_runtime_dirs
+from backend.plugins import discover, run_on_captures
+from backend.runner import JobRunner
+from backend.vault import Vault
+from backend.wardrive import parse_wardrive_csv
+
+WEAK = "WPA*02*aa*aabbccddeeff*112233445566*54657374*11*22*00"
+STRONG = "WPA*02*bb*aabbccddeeff*112233445566*54657374*11*22*02"
+
+
+class ParseTests(unittest.TestCase):
+    def test_quality_prefers_authorized_m2(self):
+        self.assertGreater(score_quality("02", "02"), score_quality("02", "00"))
+        self.assertGreater(score_quality("02", "00"), score_quality("02", "80"))
+
+    def test_parse_essid_and_mac(self):
+        parsed = parse_hash_line(STRONG)
+        self.assertEqual(parsed["essid"], "Test")
+        self.assertEqual(parsed["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(parsed["hash_type"], "eapol")
+        self.assertEqual(parsed["quality"], 100)
+
+    def test_status_json(self):
+        line = '{"status":3,"progress":[25,100],"devices":[{"speed":1500}],"estimated_stop":0}'
+        parsed = parse_status_line(line)
+        self.assertEqual(parsed["progress"], 25.0)
+        self.assertIn("H/s", parsed["speed"])
+
+    def test_wigle_csv(self):
+        text = (
+            "WigleWifi-1.4,appRelease=1\n"
+            "MAC,SSID,AuthMode,FirstSeen,Channel,RSSI,CurrentLatitude,CurrentLongitude,AltitudeMeters,AccuracyMeters,Type\n"
+            "AA:BB:CC:DD:EE:FF,Cafe,WPA2,2024-01-01,6,-40,35.7,51.4,0,10,WIFI\n"
+            "bad,row,x,x,x,x,nope,nope,0,0,WIFI\n"
+        )
+        points, skipped = parse_wardrive_csv(text)
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0]["essid"], "Cafe")
+        self.assertEqual(points[0]["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(skipped, 1)
+
+
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        for folder in (UPLOADS, WORDLISTS, VAULT_DIR):
+            if folder.exists():
+                shutil.rmtree(folder)
+        ensure_runtime_dirs()
+        self.vault = Vault()
+        self.vault.unlock("correct-horse", create=True)
+
+    def tearDown(self):
+        self.vault.lock()
+
+    def test_short_password_rejected(self):
+        self.vault.lock()
+        os.remove(self.vault.path)
+        with self.assertRaises(VaultError):
+            self.vault.unlock("short", create=True)
+
+    def test_file_is_not_plaintext_sqlite(self):
+        blob = self.vault.path.read_bytes()
+        self.assertFalse(blob.startswith(b"SQLite format 3"))
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn = sqlite3.connect(self.vault.path)
+            conn.execute("select count(*) from sqlite_master")
+
+    def test_wrong_password_keeps_data(self):
+        self.vault.add_event(None, "manual", "keep me")
+        self.vault.lock()
+        with self.assertRaises(VaultError) as caught:
+            self.vault.unlock("wrong-password-here", create=False)
+        self.assertIn("Wrong password", caught.exception.message)
+        self.vault.unlock("correct-horse", create=False)
+        notes = self.vault.list_events()
+        self.assertEqual(notes[0]["message"], "keep me")
+
+    def test_best_hash_wins(self):
+        first = ingest_many(self.vault, [("weak.hc22000", (WEAK + "\n").encode())])
+        self.assertEqual(first["results"][0]["outcomes"][0]["action"], "kept")
+        second = ingest_many(self.vault, [("strong.hc22000", (STRONG + "\n").encode())])
+        self.assertEqual(second["results"][0]["outcomes"][0]["action"], "replaced")
+        third = ingest_many(self.vault, [("weak-again.hc22000", (WEAK + "\n").encode())])
+        self.assertEqual(third["results"][0]["outcomes"][0]["action"], "skipped")
+        row = self.vault.get_capture(first["results"][0]["outcomes"][0]["capture_id"])
+        self.assertEqual(row["quality"], 100)
+        self.assertTrue(row["hash_line"].startswith("WPA*02*bb*"))
+
+    def test_pcap_without_hcx_is_a_failed_note(self):
+        result = ingest_many(self.vault, [("x.pcap", b"\xd4\xc3\xb2\xa1" + b"\x00" * 24)])
+        outcome = result["results"][0]["outcomes"][0]
+        self.assertEqual(outcome["action"], "failed")
+        self.assertIn("hcxpcapngtool", outcome["message"])
+
+    def test_plugin_and_map_link(self):
+        ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
+        names = [item["name"] for item in discover()]
+        self.assertIn("example_plugin", names)
+        capture = self.vault.list_captures()[0]
+        results = run_on_captures(self.vault, [self.vault.get_capture(capture["id"])])
+        self.assertTrue(any(item["ok"] and "Checked Test" in item["result"]["note"] for item in results))
+        saved = self.vault.add_points([{
+            "bssid": "aa:bb:cc:dd:ee:ff",
+            "essid": "Test",
+            "lat": 35.7,
+            "lon": 51.4,
+            "signal": -40,
+            "channel": "6",
+            "encryption": "WPA2",
+        }], "sample.csv")
+        self.assertEqual(saved["linked"], 1)
+        located = self.vault.get_capture(capture["id"])
+        self.assertAlmostEqual(located["lat"], 35.7)
+
+    def test_missing_hashcat_marks_the_job_failed(self):
+        ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
+        wordlist = WORDLISTS / "tiny.txt"
+        wordlist.write_text("password\n", encoding="utf-8")
+        listed = self.vault.add_wordlist("tiny", str(wordlist), wordlist.stat().st_size, 1)
+        capture = self.vault.list_captures()[0]
+        runner = JobRunner(self.vault)
+        runner.attach()
+        try:
+            runner.enqueue(capture["id"], listed["id"])
+            status = ""
+            for _ in range(50):
+                job = self.vault.list_jobs()[0]
+                status = job["status"]
+                if status in {"failed", "cracked", "exhausted"}:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status, "failed")
+            self.assertIn("hashcat", job["error"])
+        finally:
+            runner.detach()
+
+
+if __name__ == "__main__":
+    unittest.main()

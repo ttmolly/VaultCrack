@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+uploads/
+wordlists/
+vault/
+*.hc22000
+*.pot
+*.restore
+.DS_Store
+frontend/fonts/*.woff2
+frontend/vendor/leaflet/images/

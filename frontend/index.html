@@ -1,138 +1,67 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<title>VaultCrack</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>
-  :root { --bg:#0d1117; --side:#161b22; --card:#21262d; --border:#30363d; --text:#c9d1d9; --accent:#58a6ff; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family: system-ui, monospace; }
-  .sidebar { width:220px; background:var(--side); height:100vh; position:fixed; padding:16px; border-right:1px solid var(--border); }
-  .sidebar h2 { margin:0 0 20px; font-size:1.2rem; }
-  .sidebar div { padding:10px 8px; cursor:pointer; border-radius:6px; margin:4px 0; }
-  .sidebar div:hover, .sidebar div.active { background:var(--card); }
-  .main { margin-left:220px; padding:20px; }
-  .drop { border:2px dashed var(--border); padding:40px; text-align:center; border-radius:8px; background:var(--side); cursor:pointer; }
-  .drop.over { border-color:var(--accent); }
-  table { width:100%; border-collapse:collapse; margin-top:12px; }
-  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
-  .note { background:var(--card); padding:10px; margin:6px 0; border-left:3px solid #f85149; border-radius:4px; }
-  .note.duplicate { border-left-color:#d29922; }
-  button, input, select { background:var(--card); color:var(--text); border:1px solid var(--border); padding:8px 12px; border-radius:6px; margin:4px; }
-  #map { height:480px; border-radius:8px; margin-top:12px; }
-  .hidden { display:none; }
-</style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VaultCrack</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2314181d'/%3E%3Crect x='8' y='14' width='16' height='12' rx='2' fill='%23e0a24a'/%3E%3Cpath d='M11 14v-3a5 5 0 0 1 10 0v3' fill='none' stroke='%23e0a24a' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
 </head>
 <body>
-<div class="sidebar">
-  <h2>VaultCrack</h2>
-  <div onclick="show('drop')" class="active">Drop & Clean</div>
-  <div onclick="show('notes')">Notes</div>
-  <div onclick="show('captures')">Captures</div>
-  <div onclick="show('wordlists')">Wordlists</div>
-  <div onclick="show('jobs')">Jobs</div>
-  <div onclick="show('map')">Map</div>
-  <div onclick="show('plugins')">Plugins</div>
-</div>
-<div class="main">
-  <section id="drop">
-    <h1>Drop & Clean</h1>
-    <div class="drop" id="dz">Drop PCAPs here or click to select<br><input type="file" id="fi" multiple accept=".pcap,.pcapng,.cap" hidden></div>
+  <section id="lock" class="lock">
+    <form id="lock-form" class="lock-card">
+      <p class="kicker">Local vault</p>
+      <h1>VaultCrack</h1>
+      <p class="lede" id="lock-copy">Open the encrypted vault. A wrong password leaves it locked.</p>
+      <label for="password">Passphrase</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" minlength="8" required>
+      <label class="check" id="create-row">
+        <input id="create" type="checkbox">
+        Create a new vault
+      </label>
+      <button class="primary" type="submit" id="unlock-btn">Unlock</button>
+      <p class="fine">Only for networks you own or have permission to test. This app organizes files. It does not capture traffic.</p>
+    </form>
   </section>
-  <section id="notes" class="hidden">
-    <h1>Notes</h1>
-    <div id="notesList"></div>
-  </section>
-  <section id="captures" class="hidden">
-    <h1>Captures</h1>
-    <div id="capTable"></div>
-  </section>
-  <section id="wordlists" class="hidden">
-    <h1>Wordlists</h1>
-    <input type="file" id="wlFile" accept=".txt,.lst">
-    <button onclick="uploadWordlist()">Add Wordlist</button>
-    <div id="wlList"></div>
-  </section>
-  <section id="jobs" class="hidden">
-    <h1>Jobs</h1>
-    <div id="jobList"></div>
-  </section>
-  <section id="map" class="hidden">
-    <h1>Map</h1>
-    <div id="map"></div>
-  </section>
-  <section id="plugins" class="hidden">
-    <h1>Plugins</h1>
-    <div id="pluginList"></div>
-  </section>
-</div>
-<script>
-function show(id) {
-  document.querySelectorAll('.main section').forEach(s => s.classList.add('hidden'));
-  document.getElementById(id).classList.remove('hidden');
-  document.querySelectorAll('.sidebar div').forEach(d => d.classList.remove('active'));
-  event.target.classList.add('active');
-  if (id === 'notes') loadNotes();
-  if (id === 'captures') loadCaptures();
-  if (id === 'wordlists') loadWordlists();
-  if (id === 'jobs') loadJobs();
-  if (id === 'map' && !window.mapInited) initMap();
-  if (id === 'plugins') loadPlugins();
-}
-const dz = document.getElementById('dz');
-const fi = document.getElementById('fi');
-dz.onclick = () => fi.click();
-dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
-dz.ondragleave = () => dz.classList.remove('over');
-dz.ondrop = e => { e.preventDefault(); dz.classList.remove('over'); upload(e.dataTransfer.files); };
-fi.onchange = () => upload(fi.files);
-async function upload(files) {
-  const fd = new FormData();
-  for (let f of files) fd.append('files', f);
-  const r = await fetch('/api/drop', {method:'POST', body:fd});
-  const d = await r.json();
-  alert('Processed ' + d.processed + ' files');
-  loadNotes(); loadCaptures();
-}
-async function loadNotes() {
-  const d = await (await fetch('/api/notes')).json();
-  document.getElementById('notesList').innerHTML = d.notes.map(n =>
-    `<div class="note ${n.type}">${n.message} <small>${n.created}</small></div>`
-  ).join('') || '<p>No notes</p>';
-}
-async function loadCaptures() {
-  const d = await (await fetch('/api/captures')).json();
-  if (!d.captures.length) { document.getElementById('capTable').innerHTML = '<p>None</p>'; return; }
-  document.getElementById('capTable').innerHTML = '<table><tr><th>File</th><th>ESSID</th><th>BSSID</th><th>Tag</th></tr>' +
-    d.captures.map(c => `<tr><td>${c.filename}</td><td>${c.essid||''}</td><td>${c.bssid||''}</td><td>${c.tag||''}</td></tr>`).join('') + '</table>';
-}
-async function uploadWordlist() {
-  const f = document.getElementById('wlFile').files[0];
-  if (!f) return;
-  const fd = new FormData(); fd.append('file', f);
-  await fetch('/api/wordlists', {method:'POST', body:fd});
-  loadWordlists();
-}
-async function loadWordlists() {
-  const d = await (await fetch('/api/wordlists')).json();
-  document.getElementById('wlList').innerHTML = d.wordlists.map(w => `<div>${w.name} (${w.size} bytes)</div>`).join('') || '<p>None</p>';
-}
-async function loadJobs() {
-  const d = await (await fetch('/api/jobs')).json();
-  document.getElementById('jobList').innerHTML = d.jobs.map(j => `<div>${j.essid||''} + ${j.wordlist||''} — ${j.status}</div>`).join('') || '<p>None</p>';
-}
-async function loadPlugins() {
-  const d = await (await fetch('/api/plugins')).json();
-  document.getElementById('pluginList').innerHTML = d.plugins.map(p => `<div>${p.name}</div>`).join('') || '<p>No plugins</p>';
-}
-function initMap() {
-  window.mapInited = true;
-  const map = L.map('map').setView([0,0], 2);
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution:'© OpenStreetMap'}).addTo(map);
-}
-loadNotes();
-</script>
+
+  <div id="app" class="app" hidden>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div>
+          <strong>VaultCrack</strong>
+          <em>Encrypted</em>
+        </div>
+      </div>
+      <nav id="nav" aria-label="Sections">
+        <button type="button" data-view="vault">Vault</button>
+        <button type="button" data-view="drop">Drop & clean</button>
+        <button type="button" data-view="notes">Notes</button>
+        <button type="button" data-view="wordlists">Wordlists</button>
+        <button type="button" data-view="jobs">Jobs <i id="live-dot" hidden></i></button>
+        <button type="button" data-view="map">Map</button>
+        <button type="button" data-view="plugins">Plugins</button>
+      </nav>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <p class="kicker" id="kicker">Vault</p>
+          <h1 id="title">Handshakes</h1>
+        </div>
+        <div class="top-actions">
+          <span class="pill" id="tool-pill">Checking tools</span>
+          <button type="button" id="lock-btn">Lock</button>
+        </div>
+      </header>
+      <main id="view"></main>
+    </div>
+  </div>
+
+  <aside id="drawer" class="drawer" hidden></aside>
+  <div id="toasts" aria-live="polite"></div>
+  <script src="/static/vendor/leaflet/leaflet.js"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>

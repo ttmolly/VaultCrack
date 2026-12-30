@@ -1,24 +1,18 @@
-# VaultCrack Plugin Example
+"""Example plugin: note the ESSID and what kind of hash is stored.
 
-Plugins are simple Python modules placed in the `plugins/` folder.
+Drop more modules next to this file. Each one must define process(handshake)
+and return a dict. handshake includes:
 
-Each plugin should define a function:
+  bssid, essid, filename, tag, hash (may be empty), quality,
+  hash_type, lat, lon, signal, notes
+"""
 
-```python
+
 def process(handshake: dict) -> dict:
-    """
-    handshake contains:
-      - bssid
-      - essid
-      - filename
-      - tag
-      - hash (optional)
-    Return a dict with extra info to show in the UI.
-    """
+    essid = handshake.get("essid") or "unknown"
+    bssid = handshake.get("bssid") or "unknown"
+    kind = handshake.get("hash_type") or "no-hash"
     return {
-        "note": f"Checked {handshake.get('essid', 'unknown')}",
-        "extra": "example"
+        "note": f"Checked {essid} ({bssid})",
+        "extra": kind,
     }
-```
-
-The app will call `process()` on every capture and display the result in Notes or a plugin panel.
