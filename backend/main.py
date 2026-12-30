@@ -219,6 +219,13 @@ async def add_note(request: Request):
     return {"note": event}
 
 
+@app.get("/api/cracked")
+def cracked():
+    _require()
+    entries = vault.list_cracked()
+    return {"count": len(entries), "entries": entries}
+
+
 @app.get("/api/insights")
 def insights():
     _require()

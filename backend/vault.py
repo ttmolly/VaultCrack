@@ -582,6 +582,45 @@ class Vault:
                 (job_id,),
             )
 
+    def list_cracked(self) -> list[dict]:
+        """Handshakes tagged cracked, with the job that recovered the passphrase."""
+        with self._guard:
+            self._require()
+            rows = self._all(
+                """
+                SELECT
+                    c.id AS capture_id,
+                    c.essid,
+                    c.bssid,
+                    c.filename,
+                    c.notes,
+                    c.updated_at,
+                    j.recovered AS passphrase,
+                    j.finished_at AS cracked_at,
+                    w.name AS wordlist
+                FROM captures c
+                LEFT JOIN jobs j ON j.id = (
+                    SELECT j2.id FROM jobs j2
+                    WHERE j2.capture_id = c.id AND j2.status = 'cracked'
+                    ORDER BY CASE WHEN j2.recovered IS NOT NULL AND j2.recovered != '' THEN 1 ELSE 0 END DESC,
+                             j2.finished_at DESC,
+                             j2.id DESC
+                    LIMIT 1
+                )
+                LEFT JOIN wordlists w ON w.id = j.wordlist_id
+                WHERE c.tag = 'cracked'
+                ORDER BY COALESCE(j.finished_at, c.updated_at) DESC, c.id DESC
+                """
+            )
+            for row in rows:
+                if not row.get("cracked_at"):
+                    row["cracked_at"] = row.get("updated_at")
+                row["passphrase"] = row.get("passphrase") or ""
+                row["wordlist"] = row.get("wordlist") or ""
+                row["essid"] = row.get("essid") or ""
+                row["notes"] = row.get("notes") or ""
+            return rows
+
     def list_jobs(self) -> list[dict]:
         with self._guard:
             self._require()

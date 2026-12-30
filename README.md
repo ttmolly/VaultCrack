@@ -11,6 +11,7 @@ Only use it on networks you own or have permission to test.
 - Password unlock. The database is SQLCipher. A wrong password does not decrypt it.
 - Drop & clean: pcap/pcapng/cap through `hcxpcapngtool`, or a ready `.hc22000` file. Same BSSID + ESSID collapses to the stronger hash. Failures and duplicates land in Notes.
 - Notes and a small insight board (ESSID patterns, wordlist hit rate, lists that failed together).
+- Cracked: only recovered handshakes. Shows the ESSID, BSSID, passphrase, wordlist, and time, with one-click copy, a short note, and a link back to the capture. The list stays inside the encrypted vault.
 - Wordlists: upload a file or register a path. Line counts run in the background. Each job records an attempt against the handshake.
 - Jobs: one hashcat at a time, mode 22000, dictionary only, `--session` restore files under `vault/sessions/`. Pause sends SIGINT so hashcat can write the restore file. After a restart the job shows as Interrupted and Resume continues it.
 - Map: Leaflet + OpenStreetMap. Import a WiGLE CSV or a file with `bssid,essid,lat,lon`. Points with a matching BSSID are linked onto the capture.

@@ -1,5 +1,6 @@
 const VIEWS = {
   vault: ["Vault", "Best copy of each network"],
+  cracked: ["Cracked", "Passphrases recovered from this vault"],
   drop: ["Drop & clean", "Convert, dedupe, and keep the strongest hash"],
   notes: ["Notes", "Failures, duplicates, and what you wrote down"],
   wordlists: ["Wordlists", "Files a job is allowed to read"],
@@ -27,6 +28,7 @@ const LABEL = {
 const state = {
   view: "vault",
   captures: [],
+  cracked: [],
   wordlists: [],
   jobs: [],
   tools: {},
@@ -128,7 +130,7 @@ function go(name) {
   renderers[name]();
 }
 
-const renderers = { vault: renderVault, drop: renderDrop, notes: renderNotes, wordlists: renderWordlists, jobs: renderJobs, map: renderMap, plugins: renderPlugins };
+const renderers = { vault: renderVault, cracked: renderCracked, drop: renderDrop, notes: renderNotes, wordlists: renderWordlists, jobs: renderJobs, map: renderMap, plugins: renderPlugins };
 
 async function renderVault() {
   const data = await api("/api/captures");
@@ -180,6 +182,63 @@ function paintCaptures() {
       <td class="mono">${esc(row.tried || 0)}</td>
       <td>${row.lat == null ? "—" : esc(Number(row.lat).toFixed(4) + ", " + Number(row.lon).toFixed(4))}</td>
     </tr>`).join("")}</tbody></table></div>`;
+}
+
+function formatWhen(iso) {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString();
+}
+
+async function copyPassphrase(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_err) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+  toast("Passphrase copied");
+}
+
+async function renderCracked() {
+  const data = await api("/api/cracked");
+  state.cracked = data.entries;
+  const count = data.count;
+  if (!count) {
+    view.innerHTML = `
+      <p class="count-line"><b>0</b> cracked</p>
+      <p class="empty">No recovered handshakes yet. They show up here after a job recovers a passphrase.</p>`;
+    return;
+  }
+  view.innerHTML = `
+    <p class="count-line"><b>${count}</b> cracked</p>
+    <div class="stack">${data.entries.map((row) => {
+      const name = row.essid || "(hidden)";
+      const phrase = row.passphrase
+        ? `<code class="mono pass">${esc(row.passphrase)}</code><button type="button" data-copy="${row.capture_id}">Copy</button>`
+        : `<code class="mono pass muted">No passphrase stored</code>`;
+      return `<article class="card">
+        <div class="crack-head">
+          <div>
+            <h2>${esc(name)}</h2>
+            <p class="mono">${esc(row.bssid || "—")}</p>
+          </div>
+          <button type="button" data-open="${row.capture_id}">Open capture</button>
+        </div>
+        <div class="pass-row">${phrase}</div>
+        <p class="fine">${esc(row.wordlist || "Wordlist unknown")} · ${esc(formatWhen(row.cracked_at))}</p>
+        <form class="note-row" data-crack-note="${row.capture_id}">
+          <input name="notes" maxlength="280" placeholder="Short note" value="${esc(row.notes || "")}">
+          <button type="submit">Save note</button>
+        </form>
+      </article>`;
+    }).join("")}</div>`;
 }
 
 function renderDrop() {
@@ -530,6 +589,12 @@ view.addEventListener("click", async (event) => {
   }
   const open = event.target.closest("[data-open]");
   if (open) { openCapture(open.dataset.open); return; }
+  const copy = event.target.closest("[data-copy]");
+  if (copy) {
+    const entry = state.cracked.find((row) => String(row.capture_id) === copy.dataset.copy);
+    if (entry && entry.passphrase) copyPassphrase(entry.passphrase);
+    return;
+  }
   if (event.target.id === "dropzone" || event.target.closest("#dropzone")) {
     if (event.target.id !== "file") document.getElementById("file")?.click();
   }
@@ -591,6 +656,16 @@ view.addEventListener("drop", (event) => {
 
 view.addEventListener("submit", async (event) => {
   const form = event.target;
+  if (form.dataset.crackNote) {
+    event.preventDefault();
+    try {
+      await api(`/api/captures/${form.dataset.crackNote}`, { method: "PATCH", body: { notes: form.notes.value } });
+      const entry = state.cracked.find((row) => String(row.capture_id) === form.dataset.crackNote);
+      if (entry) entry.notes = form.notes.value;
+      toast("Note saved");
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
   if (form.id === "note-form") {
     event.preventDefault();
     const body = { message: form.message.value, capture_id: form.capture_id.value || null };

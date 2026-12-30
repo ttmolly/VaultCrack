@@ -20,7 +20,7 @@ from backend.hashparse import parse_hash_line, score_quality
 from backend.paths import UPLOADS, VAULT_DIR, WORDLISTS, ensure_runtime_dirs
 from backend.plugins import discover, run_on_captures
 from backend.runner import JobRunner
-from backend.vault import Vault
+from backend.vault import Vault, utcnow
 from backend.wardrive import parse_wardrive_csv
 
 WEAK = "WPA*02*aa*aabbccddeeff*112233445566*54657374*11*22*00"
@@ -130,6 +130,27 @@ class VaultTests(unittest.TestCase):
         self.assertEqual(saved["linked"], 1)
         located = self.vault.get_capture(capture["id"])
         self.assertAlmostEqual(located["lat"], 35.7)
+
+    def test_cracked_list_is_only_recovered(self):
+        ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
+        wordlist = WORDLISTS / "tiny.txt"
+        wordlist.write_text("secret-pass\n", encoding="utf-8")
+        listed = self.vault.add_wordlist("tiny", str(wordlist), wordlist.stat().st_size, 1)
+        capture = self.vault.list_captures()[0]
+        self.assertEqual(self.vault.list_cracked(), [])
+        self.vault.insert_capture(filename="other.pcap", tag="ready", essid="StillLocked", bssid="11:22:33:44:55:66")
+        job = self.vault.create_job(capture["id"], listed["id"])
+        self.vault.update_job(job["id"], status="cracked", recovered="secret-pass", finished_at=utcnow())
+        self.vault.update_capture(capture["id"], tag="cracked", notes="lobby router")
+        rows = self.vault.list_cracked()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["essid"], "Test")
+        self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(rows[0]["passphrase"], "secret-pass")
+        self.assertEqual(rows[0]["wordlist"], "tiny")
+        self.assertEqual(rows[0]["notes"], "lobby router")
+        self.assertTrue(rows[0]["cracked_at"])
+        self.assertNotIn("hash_line", rows[0])
 
     def test_missing_hashcat_marks_the_job_failed(self):
         ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
