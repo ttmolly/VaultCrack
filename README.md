@@ -11,7 +11,10 @@ Only use it on networks you own or have permission to test.
 - Password unlock. The database is SQLCipher. A wrong password does not decrypt it.
 - Drop & clean: pcap/pcapng/cap through `hcxpcapngtool`, or a ready `.hc22000` file. Same BSSID + ESSID collapses to the stronger hash. Failures and duplicates land in Notes.
 - Notes and a small insight board (ESSID patterns, wordlist hit rate, lists that failed together).
-- Cracked: a sidebar page for recovered handshakes only. It shows the ESSID, BSSID, passphrase, wordlist, and time, with one-click copy and a short note. Once a passphrase is stored it stays stored. A later import keeps the cracked tag, and deleting a wordlist does not delete the passphrase.
+- Cracked: a sidebar page for recovered handshakes only. It shows the ESSID, BSSID, passphrase, wordlist, and time, with one-click copy and a short note. Search by ESSID, BSSID, wordlist, or date, and export the list as CSV. Once a passphrase is stored it stays stored. A later import keeps the cracked tag, and deleting a wordlist does not delete the passphrase.
+- Mark cracked by hand: open a handshake and paste a password you already know, or find it from the Cracked page. That does not run hashcat, and it will not replace a passphrase that is already stored.
+- Search on Vault, Notes, and Cracked (ESSID, BSSID, tag or note kind, and a date range).
+- Export metadata writes a JSON backup of names, tags, notes, job status, and map points. It leaves out hash lines and passphrases. Use the Cracked CSV when you need the passwords.
 - Large vaults stay paged. Captures, notes, jobs, and cracked results load 50 at a time. List queries do not pull hash lines into memory. The log rotates (about 2 MB total) and redacts hash lines.
 - Wordlists: upload a file or register a path. Line counts run in the background. Each job records an attempt against the handshake.
 - Jobs: one hashcat at a time, mode 22000, dictionary only, `--session` restore files under `vault/sessions/`. Pause sends SIGINT so hashcat can write the restore file. After a restart the job shows as Interrupted and Resume continues it.

@@ -36,6 +36,15 @@ const state = {
   tools: {},
   filter: "all",
   query: "",
+  since: "",
+  until: "",
+  noteQuery: "",
+  noteKind: "",
+  noteSince: "",
+  noteUntil: "",
+  crackQuery: "",
+  crackSince: "",
+  crackUntil: "",
   offset: { vault: 0, notes: 0, jobs: 0, cracked: 0 },
   totals: { vault: 0, notes: 0, jobs: 0, cracked: 0 },
   poll: null,
@@ -147,14 +156,20 @@ function pager(name, total, offset) {
   </div>`;
 }
 
-async function renderVault() {
+function captureParams() {
   const params = new URLSearchParams({
     limit: String(PAGE),
     offset: String(state.offset.vault || 0),
   });
   if (state.filter !== "all") params.set("tag", state.filter);
   if (state.query.trim()) params.set("q", state.query.trim());
-  const data = await api("/api/captures?" + params.toString());
+  if (state.since) params.set("since", state.since);
+  if (state.until) params.set("until", state.until);
+  return params;
+}
+
+async function renderVault() {
+  const data = await api("/api/captures?" + captureParams().toString());
   state.captures = data.captures;
   state.totals.vault = data.total;
   const counts = data.counts || { all: data.total, ready: 0, failed: 0, cracked: 0, priority: 0 };
@@ -170,7 +185,9 @@ async function renderVault() {
     </section>
     <div class="toolbar">
       <div class="chips">${chips}</div>
-      <input class="grow" id="q" placeholder="Filter ESSID or BSSID" value="${esc(state.query)}">
+      <input class="grow" id="q" placeholder="ESSID or BSSID" value="${esc(state.query)}">
+      <input id="since" type="date" aria-label="From date" value="${esc(state.since)}">
+      <input id="until" type="date" aria-label="To date" value="${esc(state.until)}">
     </div>
     <div id="vault-table"></div>`;
   document.getElementById("q").addEventListener("input", (event) => {
@@ -179,19 +196,21 @@ async function renderVault() {
     clearTimeout(state.searchTimer);
     state.searchTimer = setTimeout(refreshVaultTable, 250);
   });
+  const onDate = () => {
+    state.since = document.getElementById("since").value;
+    state.until = document.getElementById("until").value;
+    state.offset.vault = 0;
+    refreshVaultTable();
+  };
+  document.getElementById("since").addEventListener("change", onDate);
+  document.getElementById("until").addEventListener("change", onDate);
   paintCaptures();
 }
 
 async function refreshVaultTable() {
   if (state.view !== "vault") return;
-  const params = new URLSearchParams({
-    limit: String(PAGE),
-    offset: String(state.offset.vault || 0),
-  });
-  if (state.filter !== "all") params.set("tag", state.filter);
-  if (state.query.trim()) params.set("q", state.query.trim());
   try {
-    const data = await api("/api/captures?" + params.toString());
+    const data = await api("/api/captures?" + captureParams().toString());
     state.captures = data.captures;
     state.totals.vault = data.total;
     paintCaptures();
@@ -243,19 +262,19 @@ async function copyPassphrase(text) {
 }
 
 async function renderCracked() {
-  const data = await api(`/api/cracked?limit=${PAGE}&offset=${state.offset.cracked || 0}`);
+  const params = new URLSearchParams({
+    limit: String(PAGE),
+    offset: String(state.offset.cracked || 0),
+  });
+  if (state.crackQuery.trim()) params.set("q", state.crackQuery.trim());
+  if (state.crackSince) params.set("since", state.crackSince);
+  if (state.crackUntil) params.set("until", state.crackUntil);
+  const data = await api("/api/cracked?" + params.toString());
   state.cracked = data.entries;
   state.totals.cracked = data.count;
-  const count = data.count;
-  if (!count) {
-    view.innerHTML = `
-      <p class="count-line"><b>0</b> cracked</p>
-      <p class="empty">No recovered handshakes yet. They show up here after a job recovers a passphrase.</p>`;
-    return;
-  }
-  view.innerHTML = `
-    <p class="count-line"><b>${count}</b> cracked</p>
-    <div class="table-wrap"><table>
+  const total = data.unfiltered ?? data.count;
+  const filtered = Boolean(state.crackQuery.trim() || state.crackSince || state.crackUntil);
+  const table = data.entries.length ? `<div class="table-wrap"><table>
       <thead><tr><th>ESSID</th><th>BSSID</th><th>Passphrase</th><th>Wordlist</th><th>When</th><th>Note</th></tr></thead>
       <tbody>${data.entries.map((row) => {
         const phrase = row.passphrase
@@ -275,8 +294,36 @@ async function renderCracked() {
           </td>
         </tr>`;
       }).join("")}</tbody>
-    </table></div>
-    ${pager("cracked", count, state.offset.cracked || 0)}`;
+    </table></div>${pager("cracked", data.count, state.offset.cracked || 0)}`
+    : `<p class="empty">${filtered ? "No matches for that filter." : "No recovered handshakes yet. Paste a known password below, or wait for a job."}</p>`;
+  view.innerHTML = `
+    <div class="toolbar">
+      <p class="count-line"><b>${total}</b> cracked</p>
+      <input class="grow" id="crack-q" placeholder="ESSID, BSSID, or wordlist" value="${esc(state.crackQuery)}">
+      <input id="crack-since" type="date" aria-label="From date" value="${esc(state.crackSince)}">
+      <input id="crack-until" type="date" aria-label="To date" value="${esc(state.crackUntil)}">
+      <a class="button" href="/api/export/cracked.csv">Export CSV</a>
+    </div>
+    <form id="mark-search" class="card toolbar">
+      <input class="grow" name="q" placeholder="Find a handshake to mark cracked" required>
+      <button type="submit" style="width:auto">Find</button>
+    </form>
+    <div id="mark-hits"></div>
+    ${table}`;
+  document.getElementById("crack-q").addEventListener("input", (event) => {
+    state.crackQuery = event.target.value;
+    state.offset.cracked = 0;
+    clearTimeout(state.crackTimer);
+    state.crackTimer = setTimeout(renderCracked, 250);
+  });
+  const onDate = () => {
+    state.crackSince = document.getElementById("crack-since").value;
+    state.crackUntil = document.getElementById("crack-until").value;
+    state.offset.cracked = 0;
+    renderCracked();
+  };
+  document.getElementById("crack-since").addEventListener("change", onDate);
+  document.getElementById("crack-until").addEventListener("change", onDate);
 }
 
 function renderDrop() {
@@ -314,8 +361,16 @@ async function uploadFiles(fileList) {
 }
 
 async function renderNotes() {
+  const params = new URLSearchParams({
+    limit: String(PAGE),
+    offset: String(state.offset.notes || 0),
+  });
+  if (state.noteQuery.trim()) params.set("q", state.noteQuery.trim());
+  if (state.noteKind) params.set("tag", state.noteKind);
+  if (state.noteSince) params.set("since", state.noteSince);
+  if (state.noteUntil) params.set("until", state.noteUntil);
   const [notes, insights] = await Promise.all([
-    api(`/api/notes?limit=${PAGE}&offset=${state.offset.notes || 0}`),
+    api("/api/notes?" + params.toString()),
     api("/api/insights"),
   ]);
   state.totals.notes = notes.total || notes.notes.length;
@@ -333,7 +388,16 @@ async function renderNotes() {
   const feed = notes.notes.map((note) =>
     `<p class="note ${esc(note.kind)}">${esc(note.message)}<small>${esc(note.kind)} · ${esc(note.essid || "vault")} · ${esc(note.created_at)}</small></p>`
   ).join("");
+  const kinds = ["", "import", "duplicate", "failed", "manual", "job", "map"];
   view.innerHTML = `
+    <div class="toolbar">
+      <input class="grow" id="note-q" placeholder="ESSID, BSSID, or note text" value="${esc(state.noteQuery)}">
+      <select id="note-kind" aria-label="Note kind">
+        ${kinds.map((kind) => `<option value="${kind}" ${state.noteKind === kind ? "selected" : ""}>${kind ? esc(kind) : "Any kind"}</option>`).join("")}
+      </select>
+      <input id="note-since" type="date" aria-label="From date" value="${esc(state.noteSince)}">
+      <input id="note-until" type="date" aria-label="To date" value="${esc(state.noteUntil)}">
+    </div>
     <div class="two">
       <section class="stack">
         <form id="note-form" class="card stack">
@@ -368,6 +432,22 @@ async function renderNotes() {
         `<option value="${row.id}">${esc(row.essid || row.filename)}</option>`).join("");
     }
   }
+  document.getElementById("note-q").addEventListener("input", (event) => {
+    state.noteQuery = event.target.value;
+    state.offset.notes = 0;
+    clearTimeout(state.noteTimer);
+    state.noteTimer = setTimeout(renderNotes, 250);
+  });
+  const reloadNotes = () => {
+    state.noteKind = document.getElementById("note-kind").value;
+    state.noteSince = document.getElementById("note-since").value;
+    state.noteUntil = document.getElementById("note-until").value;
+    state.offset.notes = 0;
+    renderNotes();
+  };
+  document.getElementById("note-kind").addEventListener("change", reloadNotes);
+  document.getElementById("note-since").addEventListener("change", reloadNotes);
+  document.getElementById("note-until").addEventListener("change", reloadNotes);
 }
 
 function renderWordlists() {
@@ -558,7 +638,7 @@ async function openCapture(id) {
     <form id="cap-form" class="stack" style="margin-top:12px">
       <label>Tag
         <select name="tag">
-          ${["ready", "priority", "cracked", "ignore", "failed"].map((tag) =>
+          ${(capture.tag === "cracked" ? ["cracked"] : ["ready", "priority", "cracked", "ignore", "failed"]).map((tag) =>
             `<option value="${tag}" ${capture.tag === tag ? "selected" : ""}>${esc(label(tag))}</option>`).join("")}
         </select>
       </label>
@@ -574,6 +654,13 @@ async function openCapture(id) {
         <button type="button" data-plugins="${capture.id}">Run plugins</button>
         <button type="button" class="danger" data-del-cap="${capture.id}">Delete</button>
       </div>
+    </form>
+    <form id="mark-form" class="stack" style="margin-top:12px">
+      <label>Known password
+        <input name="password" type="text" autocomplete="off" placeholder="Paste a passphrase you already know" ${capture.has_secret ? "disabled" : ""}>
+      </label>
+      <button type="submit" ${capture.has_secret ? "disabled" : ""}>${capture.has_secret ? "Passphrase already stored" : "Mark cracked"}</button>
+      <p class="fine">Does not run hashcat. A stored passphrase is never replaced.</p>
     </form>
     <h2 style="margin-top:16px">Wordlists tried</h2>
     ${data.attempts.length ? data.attempts.map((row) =>
@@ -705,6 +792,33 @@ view.addEventListener("drop", (event) => {
 
 view.addEventListener("submit", async (event) => {
   const form = event.target;
+  if (form.dataset.mark) {
+    event.preventDefault();
+    try {
+      const result = await api(`/api/captures/${form.dataset.mark}/mark-cracked`, {
+        method: "POST",
+        body: { password: form.password.value },
+      });
+      toast(result.kept_existing ? "Already stored. Kept the original." : "Marked cracked");
+      renderCracked();
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
+  if (form.id === "mark-search") {
+    event.preventDefault();
+    try {
+      const data = await api("/api/captures?limit=8&q=" + encodeURIComponent(form.q.value));
+      const host = document.getElementById("mark-hits");
+      if (!host) return;
+      host.innerHTML = data.captures.length ? data.captures.map((row) => `
+        <form class="card toolbar" data-mark="${row.id}">
+          <div>${esc(row.essid || "(hidden)")} <span class="mono">${esc(row.bssid || "—")}</span></div>
+          <input class="grow" name="password" type="text" autocomplete="off" placeholder="Known password" ${row.has_secret ? "disabled" : "required"}>
+          <button type="submit" style="width:auto" ${row.has_secret ? "disabled" : ""}>${row.has_secret ? "Already stored" : "Mark cracked"}</button>
+        </form>`).join("") : `<p class="empty">No handshake matched.</p>`;
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
   if (form.dataset.crackNote) {
     event.preventDefault();
     try {
@@ -805,9 +919,23 @@ drawer.addEventListener("click", async (event) => {
 });
 
 drawer.addEventListener("submit", async (event) => {
-  if (event.target.id !== "cap-form") return;
-  event.preventDefault();
   const form = event.target;
+  if (form.id === "mark-form") {
+    event.preventDefault();
+    const id = drawer.querySelector("[data-del-cap]").dataset.delCap;
+    try {
+      const result = await api(`/api/captures/${id}/mark-cracked`, {
+        method: "POST",
+        body: { password: form.password.value },
+      });
+      toast(result.kept_existing ? "Already stored. Kept the original." : "Marked cracked");
+      openCapture(id);
+      if (state.view === "vault" || state.view === "cracked") renderers[state.view]();
+    } catch (err) { toast(err.message, true); }
+    return;
+  }
+  if (form.id !== "cap-form") return;
+  event.preventDefault();
   const id = drawer.querySelector("[data-del-cap]").dataset.delCap;
   const body = { tag: form.tag.value, notes: form.notes.value };
   if (form.lat.value || form.lon.value) {

@@ -1,5 +1,6 @@
 """Unit tests that do not need hashcat or hcxpcapngtool."""
 
+import json
 import os
 import shutil
 import sqlite3
@@ -169,6 +170,28 @@ class VaultTests(unittest.TestCase):
         self.assertGreaterEqual(page["total"], 2)
         self.assertEqual(len(page["rows"]), 1)
         self.assertNotIn("hash_line", page["rows"][0])
+
+    def test_search_export_and_manual_mark(self):
+        ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
+        capture = self.vault.list_captures()["rows"][0]
+        self.assertEqual(self.vault.list_captures(since="2099-01-01")["total"], 0)
+        with self.assertRaises(VaultError):
+            self.vault.list_captures(since="yesterday")
+        self.assertGreaterEqual(self.vault.list_events(query="Test")["total"], 1)
+        self.vault.remember_secret(capture["id"], "secret-pass", "manual")
+        again = self.vault.remember_secret(capture["id"], "other-pass", "manual")
+        self.assertEqual(again["passphrase"], "secret-pass")
+        matched = self.vault.list_cracked(query="aa:bb")
+        self.assertEqual(matched["total"], 1)
+        self.assertEqual(self.vault.list_cracked(query="no-such-network")["total"], 0)
+        csv_text = self.vault.cracked_csv()
+        self.assertTrue(csv_text.startswith("essid,bssid,passphrase,wordlist,date\n"))
+        self.assertIn("secret-pass", csv_text)
+        meta = json.dumps(self.vault.export_metadata())
+        self.assertNotIn("secret-pass", meta)
+        self.assertNotIn("WPA*", meta)
+        self.assertFalse(json.loads(meta)["includes_secrets"])
+        self.assertTrue(self.vault.capture_detail(capture["id"])["capture"]["has_secret"])
 
     def test_missing_hashcat_marks_the_job_failed(self):
         ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])

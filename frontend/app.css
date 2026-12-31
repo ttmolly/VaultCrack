@@ -91,14 +91,18 @@ input:focus, select:focus, textarea:focus {
   border-color: var(--accent);
 }
 
-button {
+button, a.button {
   background: var(--raise);
   border: 1px solid var(--line);
   border-radius: 8px;
   min-height: 42px;
   padding: 8px 14px;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
-button:hover { border-color: var(--line-strong); }
+button:hover, a.button:hover { border-color: var(--line-strong); }
 button.primary {
   background: var(--accent);
   color: var(--accent-ink);
@@ -272,7 +276,7 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.03); }
 .note.job, .note.import { border-color: var(--ok); }
 .note small { display: block; color: var(--faint); font-family: var(--mono); font-size: 11px; }
 
-.count-line { margin: 4px 0 14px; color: var(--muted); }
+.count-line { margin: 0; color: var(--muted); white-space: nowrap; }
 .count-line b {
   color: var(--fg);
   font-size: 1.6rem;

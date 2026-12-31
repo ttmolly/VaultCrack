@@ -6,6 +6,8 @@ A wrong passphrase fails the HMAC check and the file stays encrypted.
 
 from __future__ import annotations
 
+import csv
+import io
 import os
 import secrets
 import threading
@@ -168,7 +170,38 @@ def _like(text: str | None) -> str | None:
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _check_date(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        raise VaultError("Use dates as YYYY-MM-DD.")
+    year, month, day = text.split("-")
+    if not (year.isdigit() and month.isdigit() and day.isdigit()):
+        raise VaultError("Use dates as YYYY-MM-DD.")
+    if not (1 <= int(month) <= 12 and 1 <= int(day) <= 31):
+        raise VaultError("Use dates as YYYY-MM-DD.")
+    return text
+
+
+def _date_clause(column: str, since: str | None, until: str | None, where: list, args: list) -> None:
+    start = _check_date(since)
+    end = _check_date(until)
+    if start:
+        where.append(f"substr({column}, 1, 10) >= ?")
+        args.append(start)
+    if end:
+        where.append(f"substr({column}, 1, 10) <= ?")
+        args.append(end)
+
+
+def _csv_cell(value) -> str:
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
 
 
 def _apply_key(conn, password: str) -> None:
@@ -333,20 +366,35 @@ class Vault:
             self._commit()
             return {"id": cur.lastrowid, "capture_id": capture_id, "kind": kind, "message": message[:2000], "created_at": now}
 
-    def list_events(self, limit: int = 80, offset: int = 0) -> dict:
+    def list_events(self, limit: int = 80, offset: int = 0, query: str | None = None, kind: str | None = None, since: str | None = None, until: str | None = None) -> dict:
         with self._guard:
             self._require()
             limit, offset = page_bounds(limit, offset, default=80)
-            total = self._one("SELECT COUNT(*) AS n FROM events")["n"]
+            where: list[str] = []
+            args: list = []
+            if kind:
+                where.append("e.kind = ?")
+                args.append(kind[:40])
+            needle = _like(query)
+            if needle:
+                where.append("(e.message LIKE ? OR COALESCE(c.essid, '') LIKE ? OR COALESCE(c.bssid, '') LIKE ?)")
+                args.extend((needle, needle, needle))
+            _date_clause("e.created_at", since, until, where, args)
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            total = self._one(
+                f"SELECT COUNT(*) AS n FROM events e LEFT JOIN captures c ON c.id = e.capture_id{clause}",
+                args,
+            )["n"]
             rows = self._all(
-                """
+                f"""
                 SELECT e.id, e.capture_id, e.kind, e.message, e.created_at, c.essid, c.bssid
                 FROM events e
                 LEFT JOIN captures c ON c.id = e.capture_id
+                {clause}
                 ORDER BY e.id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (limit, offset),
+                [*args, limit, offset],
             )
             return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
@@ -475,7 +523,7 @@ class Vault:
             )
             return "replaced", row
 
-    def list_captures(self, tag: str | None = None, query: str | None = None, limit: int = 50, offset: int = 0, hash_only: bool = False) -> dict:
+    def list_captures(self, tag: str | None = None, query: str | None = None, limit: int = 50, offset: int = 0, hash_only: bool = False, since: str | None = None, until: str | None = None) -> dict:
         """One page of captures. Hash lines stay out of this query."""
         with self._guard:
             self._require()
@@ -491,6 +539,7 @@ class Vault:
             if needle:
                 where.append("(c.essid LIKE ? OR c.bssid LIKE ? OR c.filename LIKE ?)")
                 args.extend((needle, needle, needle))
+            _date_clause("c.created_at", since, until, where, args)
             clause = (" WHERE " + " AND ".join(where)) if where else ""
             total = self._one(f"SELECT COUNT(*) AS n FROM captures c{clause}", args)["n"]
             rows = self._all(
@@ -498,6 +547,10 @@ class Vault:
                 SELECT c.id, c.filename, c.bssid, c.essid, c.tag, c.quality,
                        c.lat, c.lon, c.signal, c.notes, c.created_at, c.updated_at,
                        CASE WHEN c.hash_line IS NOT NULL AND c.hash_line != '' THEN 1 ELSE 0 END AS has_hash,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM recovered r
+                           WHERE r.capture_id = c.id AND r.passphrase != ''
+                       ) THEN 1 ELSE 0 END AS has_secret,
                        (SELECT COUNT(*) FROM attempts a
                          WHERE a.capture_id = c.id
                            AND a.status IN ('exhausted','cracked','aborted','running','paused','interrupted','failed')
@@ -545,6 +598,13 @@ class Vault:
             capture = self._one("SELECT * FROM captures WHERE id = ?", (capture_id,))
             if not capture:
                 raise VaultError("Capture not found.", 404)
+            recovered = self._one(
+                "SELECT passphrase, note FROM recovered WHERE capture_id = ?",
+                (capture_id,),
+            )
+            capture["has_secret"] = bool(recovered and recovered.get("passphrase"))
+            if recovered and recovered.get("note"):
+                capture["notes"] = recovered["note"]
             attempts = self._all(
                 """
                 SELECT a.id, a.status, a.created_at, a.job_id, w.id AS wordlist_id, w.name AS wordlist
@@ -794,16 +854,24 @@ class Vault:
             self._commit()
             return {"note": text}
 
-    def list_cracked(self, limit: int = 50, offset: int = 0) -> dict:
+    def list_cracked(self, limit: int = 50, offset: int = 0, query: str | None = None, since: str | None = None, until: str | None = None) -> dict:
         """Recovered handshakes only. The passphrase comes from the recovered table, not the job."""
         with self._guard:
             self._require()
             limit, offset = page_bounds(limit, offset)
-            total = self._one(
-                "SELECT COUNT(*) AS n FROM captures WHERE tag = 'cracked'"
-            )["n"]
+            where = ["c.tag = 'cracked'"]
+            args: list = []
+            needle = _like(query)
+            if needle:
+                where.append("(c.essid LIKE ? OR c.bssid LIKE ? OR COALESCE(r.wordlist_name, '') LIKE ?)")
+                args.extend((needle, needle, needle))
+            _date_clause("COALESCE(r.cracked_at, c.updated_at)", since, until, where, args)
+            clause = " WHERE " + " AND ".join(where)
+            base = "FROM captures c LEFT JOIN recovered r ON r.capture_id = c.id"
+            total = self._one(f"SELECT COUNT(*) AS n {base}{clause}", args)["n"]
+            unfiltered = self._one("SELECT COUNT(*) AS n FROM captures WHERE tag = 'cracked'")["n"]
             rows = self._all(
-                """
+                f"""
                 SELECT
                     c.id AS capture_id,
                     c.essid,
@@ -813,20 +881,150 @@ class Vault:
                     COALESCE(r.passphrase, '') AS passphrase,
                     COALESCE(r.wordlist_name, '') AS wordlist,
                     COALESCE(r.cracked_at, c.updated_at) AS cracked_at
-                FROM captures c
-                LEFT JOIN recovered r ON r.capture_id = c.id
-                WHERE c.tag = 'cracked'
+                {base}
+                {clause}
                 ORDER BY COALESCE(r.cracked_at, c.updated_at) DESC, c.id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (limit, offset),
+                [*args, limit, offset],
             )
             for row in rows:
                 row["essid"] = row.get("essid") or ""
                 row["passphrase"] = row.get("passphrase") or ""
                 row["wordlist"] = row.get("wordlist") or ""
                 row["notes"] = row.get("notes") or ""
-            return {"rows": rows, "total": total, "limit": limit, "offset": offset}
+            return {"rows": rows, "total": total, "unfiltered": unfiltered, "limit": limit, "offset": offset}
+
+    def cracked_csv(self) -> str:
+        """ESSID, BSSID, passphrase, wordlist, date. Streamed in pages so a long list stays small in memory."""
+        with self._guard:
+            self._require()
+            buffer = io.StringIO()
+            writer = csv.writer(buffer, lineterminator="\n")
+            writer.writerow(["essid", "bssid", "passphrase", "wordlist", "date"])
+            offset = 0
+            while offset < 100000:
+                rows = self._all(
+                    """
+                    SELECT c.essid AS essid,
+                           c.bssid AS bssid,
+                           COALESCE(r.passphrase, '') AS passphrase,
+                           COALESCE(r.wordlist_name, '') AS wordlist,
+                           substr(COALESCE(r.cracked_at, c.updated_at), 1, 19) AS cracked_at
+                    FROM captures c
+                    LEFT JOIN recovered r ON r.capture_id = c.id
+                    WHERE c.tag = 'cracked'
+                    ORDER BY COALESCE(r.cracked_at, c.updated_at) DESC, c.id DESC
+                    LIMIT 200 OFFSET ?
+                    """,
+                    (offset,),
+                )
+                if not rows:
+                    break
+                for row in rows:
+                    writer.writerow([
+                        _csv_cell(row["essid"]),
+                        _csv_cell(row["bssid"]),
+                        _csv_cell(row["passphrase"]),
+                        _csv_cell(row["wordlist"]),
+                        _csv_cell(row["cracked_at"]),
+                    ])
+                offset += len(rows)
+                if len(rows) < 200:
+                    break
+            return buffer.getvalue()
+
+    def export_metadata(self) -> dict:
+        """Backup of labels, notes, and status. No hash lines and no passphrases."""
+        with self._guard:
+            self._require()
+
+            def paged(sql: str, cap: int) -> tuple[list[dict], bool]:
+                rows: list[dict] = []
+                offset = 0
+                while len(rows) < cap:
+                    batch = self._all(sql, (min(200, cap - len(rows)), offset))
+                    if not batch:
+                        break
+                    rows.extend(batch)
+                    offset += len(batch)
+                    if len(batch) < 200:
+                        break
+                truncated = bool(self._all(sql, (1, cap))) if offset >= cap else False
+                return rows, truncated
+
+            captures, captures_cut = paged(
+                """
+                SELECT id, filename, bssid, essid, tag, quality, lat, lon, signal,
+                       notes, created_at, updated_at,
+                       CASE WHEN hash_line IS NOT NULL AND hash_line != '' THEN 1 ELSE 0 END AS has_hash
+                FROM captures
+                ORDER BY id
+                LIMIT ? OFFSET ?
+                """,
+                20000,
+            )
+            events, events_cut = paged(
+                """
+                SELECT id, capture_id, kind, message, created_at
+                FROM events
+                ORDER BY id DESC
+                LIMIT ? OFFSET ?
+                """,
+                5000,
+            )
+            jobs, jobs_cut = paged(
+                """
+                SELECT j.id, j.capture_id, j.status, j.progress, j.started_at, j.finished_at,
+                       w.name AS wordlist,
+                       CASE WHEN j.recovered IS NOT NULL AND j.recovered != '' THEN 1 ELSE 0 END AS has_secret
+                FROM jobs j
+                LEFT JOIN wordlists w ON w.id = j.wordlist_id
+                ORDER BY j.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                5000,
+            )
+            cracked, cracked_cut = paged(
+                """
+                SELECT c.id AS capture_id, c.essid, c.bssid,
+                       COALESCE(r.wordlist_name, '') AS wordlist,
+                       COALESCE(r.cracked_at, c.updated_at) AS cracked_at,
+                       COALESCE(NULLIF(r.note, ''), c.notes, '') AS note
+                FROM captures c
+                LEFT JOIN recovered r ON r.capture_id = c.id
+                WHERE c.tag = 'cracked'
+                ORDER BY c.id
+                LIMIT ? OFFSET ?
+                """,
+                20000,
+            )
+            return {
+                "exported_at": utcnow(),
+                "includes_secrets": False,
+                "truncated": {
+                    "captures": captures_cut,
+                    "events": events_cut,
+                    "jobs": jobs_cut,
+                    "cracked": cracked_cut,
+                },
+                "counts": self.capture_counts(),
+                "captures": captures,
+                "cracked": cracked,
+                "events": events,
+                "jobs": jobs,
+                "wordlists": self._all(
+                    "SELECT id, name, size_bytes, line_count, created_at FROM wordlists ORDER BY id LIMIT 500"
+                ),
+                "map_points": self._all(
+                    """
+                    SELECT id, bssid, essid, lat, lon, signal, source, imported_at
+                    FROM map_points
+                    ORDER BY id DESC
+                    LIMIT 8000
+                    """
+                ),
+            }
 
     def list_jobs(self, limit: int = 50, offset: int = 0) -> dict:
         with self._guard:

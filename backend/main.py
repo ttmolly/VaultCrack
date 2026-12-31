@@ -7,6 +7,7 @@ decrypt the file.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -19,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from backend.cleaner import ingest_many, safe_filename, unique_path
@@ -150,9 +151,25 @@ def tools():
 
 
 @app.get("/api/captures")
-def list_captures(tag: str | None = None, q: str | None = None, limit: int = 50, offset: int = 0, hash_only: bool = False):
+def list_captures(
+    tag: str | None = None,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    hash_only: bool = False,
+    since: str | None = None,
+    until: str | None = None,
+):
     _require()
-    page = vault.list_captures(tag=tag or None, query=q, limit=limit, offset=offset, hash_only=hash_only)
+    page = vault.list_captures(
+        tag=tag or None,
+        query=q,
+        limit=limit,
+        offset=offset,
+        hash_only=hash_only,
+        since=since,
+        until=until,
+    )
     return {
         "captures": [public_capture(row) for row in page["rows"]],
         "total": page["total"],
@@ -197,6 +214,8 @@ async def patch_capture(capture_id: int, request: Request):
     if not fields:
         raise VaultError("Nothing to update.")
     row = vault.update_capture(capture_id, **fields)
+    if "notes" in fields and row.get("tag") == "cracked":
+        vault.set_recovered_note(capture_id, fields["notes"])
     if "notes" in fields:
         vault.add_event(capture_id, "manual", fields["notes"] or "(cleared note)")
     return {"capture": public_capture(row, include_hash=True)}
@@ -224,10 +243,29 @@ async def drop(files: list[UploadFile] = File(...)):
     return result
 
 
-@app.get("/api/notes")
-def notes(limit: int = 80, offset: int = 0):
+@app.post("/api/captures/{capture_id}/mark-cracked")
+async def mark_cracked(capture_id: int, request: Request):
     _require()
-    page = vault.list_events(limit, offset)
+    body = await request.json()
+    password = str(body.get("password") or body.get("passphrase") or "").strip()
+    if not password:
+        raise VaultError("Paste the password first.")
+    if len(password) > 128 or "\n" in password or "\x00" in password:
+        raise VaultError("Password must be a single line, 128 characters or less.")
+    already = vault.has_secret(capture_id)
+    vault.remember_secret(capture_id, password, "manual")
+    if already:
+        vault.add_event(capture_id, "job", "Manual mark ignored. The stored passphrase was kept.")
+    else:
+        vault.add_event(capture_id, "job", "Marked cracked with a pasted password.")
+    logger.info("capture %s marked cracked manually (kept_existing=%s)", capture_id, already)
+    return {"ok": True, "kept_existing": already}
+
+
+@app.get("/api/notes")
+def notes(limit: int = 80, offset: int = 0, q: str | None = None, tag: str | None = None, since: str | None = None, until: str | None = None):
+    _require()
+    page = vault.list_events(limit, offset, query=q, kind=tag or None, since=since, until=until)
     return {"notes": page["rows"], "total": page["total"], "limit": page["limit"], "offset": page["offset"]}
 
 
@@ -248,10 +286,38 @@ async def add_note(request: Request):
 
 
 @app.get("/api/cracked")
-def cracked(limit: int = 50, offset: int = 0):
+def cracked(limit: int = 50, offset: int = 0, q: str | None = None, since: str | None = None, until: str | None = None):
     _require()
-    page = vault.list_cracked(limit, offset)
-    return {"count": page["total"], "entries": page["rows"], "limit": page["limit"], "offset": page["offset"]}
+    page = vault.list_cracked(limit, offset, query=q, since=since, until=until)
+    return {
+        "count": page["total"],
+        "unfiltered": page["unfiltered"],
+        "entries": page["rows"],
+        "limit": page["limit"],
+        "offset": page["offset"],
+    }
+
+
+@app.get("/api/export/cracked.csv")
+def export_cracked_csv():
+    _require()
+    return Response(
+        content=vault.cracked_csv(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=cracked.csv"},
+    )
+
+
+@app.get("/api/export/metadata.json")
+def export_metadata():
+    _require()
+    payload = vault.export_metadata()
+    logger.info("exported vault metadata (secrets excluded)")
+    return Response(
+        content=json.dumps(payload, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": "attachment; filename=vault-metadata.json"},
+    )
 
 
 @app.patch("/api/cracked/{capture_id}")
