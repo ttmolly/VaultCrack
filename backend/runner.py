@@ -104,6 +104,8 @@ class JobRunner:
             raise VaultError("Capture not found.", 404)
         if not capture.get("hash_line"):
             raise VaultError("That capture has no hash to run.", 400)
+        if capture.get("tag") == "cracked" or self.vault.has_secret(capture_id):
+            raise VaultError("This handshake is already recovered. The passphrase stays as it is.", 409)
         wordlist = self.vault.get_wordlist(wordlist_id)
         if not wordlist:
             raise VaultError("Wordlist not found.", 404)
@@ -292,7 +294,7 @@ class JobRunner:
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
-                log_handle.write(line)
+                log_handle.write(_log_line(line))
                 tail.append(line)
                 if len(tail) > 40:
                     del tail[0]
@@ -340,7 +342,10 @@ class JobRunner:
                 finished_at=utcnow(),
             )
             self.vault.record_attempt_status(job_id, "cracked")
-            self.vault.update_capture(job["capture_id"], tag="cracked")
+            if secret:
+                self.vault.remember_secret(job["capture_id"], secret, job.get("wordlist") or "")
+            else:
+                self.vault.update_capture(job["capture_id"], tag="cracked")
             self.vault.add_event(
                 job["capture_id"],
                 "job",
@@ -373,6 +378,14 @@ class JobRunner:
         self.vault.update_job(job_id, status="failed", error=message[:600], finished_at=utcnow())
         self.vault.record_attempt_status(job_id, "failed")
         logger.info("job %s failed: %s", job_id, message.splitlines()[0][:160] if message else "")
+
+
+def _log_line(line: str) -> str:
+    """Keep hashcat's status stream, but never write a recovered passphrase to disk twice."""
+    text = line or ""
+    if "WPA*" in text and ":" in text:
+        return "[recovered line omitted]\n"
+    return text
 
 
 def _signal(proc: subprocess.Popen, sig: int) -> None:

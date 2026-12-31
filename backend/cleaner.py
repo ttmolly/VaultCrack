@@ -82,33 +82,34 @@ def ingest_one(vault, filename: str, data: bytes) -> dict:
     if not parsed_lines:
         outcomes.append(_failed(vault, stored.name, str(stored), "No WPA hash lines found"))
         return {"filename": stored.name, "outcomes": outcomes}
-    for parsed in parsed_lines:
-        action, row = vault.keep_best(parsed, stored.name, str(stored), hash_path)
-        label = parsed["essid"] or "(hidden)"
-        if action == "kept":
-            message = f"Kept {label} ({parsed['bssid']}) from {stored.name}. Quality {parsed['quality']}."
-            vault.add_event(row["id"], "import", message)
-        elif action == "replaced":
-            message = (
-                f"Replaced {label} ({parsed['bssid']}) with a better hash from {stored.name}. "
-                f"Quality {parsed['quality']}."
-            )
-            vault.add_event(row["id"], "duplicate", message)
-        else:
-            message = (
-                f"Duplicate of {label} ({parsed['bssid']}). "
-                f"Kept the earlier hash and skipped {stored.name}."
-            )
-            vault.add_event(row["id"], "duplicate", message)
-        outcomes.append({
-            "action": action,
-            "message": message,
-            "bssid": parsed["bssid"],
-            "essid": parsed["essid"],
-            "tag": row["tag"],
-            "quality": row["quality"],
-            "capture_id": row["id"],
-        })
+    with vault.transaction():
+        for parsed in parsed_lines:
+            action, row = vault.keep_best(parsed, stored.name, str(stored), hash_path)
+            label = parsed["essid"] or "(hidden)"
+            if action == "kept":
+                message = f"Kept {label} ({parsed['bssid']}) from {stored.name}. Quality {parsed['quality']}."
+                vault.add_event(row["id"], "import", message)
+            elif action == "replaced":
+                message = (
+                    f"Replaced {label} ({parsed['bssid']}) with a better hash from {stored.name}. "
+                    f"Quality {parsed['quality']}."
+                )
+                vault.add_event(row["id"], "duplicate", message)
+            else:
+                message = (
+                    f"Duplicate of {label} ({parsed['bssid']}). "
+                    f"Kept the earlier hash and skipped {stored.name}."
+                )
+                vault.add_event(row["id"], "duplicate", message)
+            outcomes.append({
+                "action": action,
+                "message": message,
+                "bssid": parsed["bssid"],
+                "essid": parsed["essid"],
+                "tag": row["tag"],
+                "quality": row["quality"],
+                "capture_id": row["id"],
+            })
     logger.info("ingested %s (%s outcome(s))", stored.name, len(outcomes))
     return {"filename": stored.name, "outcomes": outcomes}
 

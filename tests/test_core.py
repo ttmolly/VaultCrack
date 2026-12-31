@@ -92,7 +92,7 @@ class VaultTests(unittest.TestCase):
         self.assertIn("Wrong password", caught.exception.message)
         self.vault.unlock("correct-horse", create=False)
         notes = self.vault.list_events()
-        self.assertEqual(notes[0]["message"], "keep me")
+        self.assertEqual(notes["rows"][0]["message"], "keep me")
 
     def test_best_hash_wins(self):
         first = ingest_many(self.vault, [("weak.hc22000", (WEAK + "\n").encode())])
@@ -115,7 +115,7 @@ class VaultTests(unittest.TestCase):
         ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
         names = [item["name"] for item in discover()]
         self.assertIn("example_plugin", names)
-        capture = self.vault.list_captures()[0]
+        capture = self.vault.list_captures()["rows"][0]
         results = run_on_captures(self.vault, [self.vault.get_capture(capture["id"])])
         self.assertTrue(any(item["ok"] and "Checked Test" in item["result"]["note"] for item in results))
         saved = self.vault.add_points([{
@@ -136,35 +136,53 @@ class VaultTests(unittest.TestCase):
         wordlist = WORDLISTS / "tiny.txt"
         wordlist.write_text("secret-pass\n", encoding="utf-8")
         listed = self.vault.add_wordlist("tiny", str(wordlist), wordlist.stat().st_size, 1)
-        capture = self.vault.list_captures()[0]
-        self.assertEqual(self.vault.list_cracked(), [])
+        capture = self.vault.list_captures()["rows"][0]
+        self.assertEqual(self.vault.list_cracked()["total"], 0)
         self.vault.insert_capture(filename="other.pcap", tag="ready", essid="StillLocked", bssid="11:22:33:44:55:66")
         job = self.vault.create_job(capture["id"], listed["id"])
         self.vault.update_job(job["id"], status="cracked", recovered="secret-pass", finished_at=utcnow())
-        self.vault.update_capture(capture["id"], tag="cracked", notes="lobby router")
+        self.vault.remember_secret(capture["id"], "secret-pass", "tiny")
+        self.vault.update_capture(capture["id"], notes="lobby router")
         rows = self.vault.list_cracked()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["essid"], "Test")
-        self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:ff")
-        self.assertEqual(rows[0]["passphrase"], "secret-pass")
-        self.assertEqual(rows[0]["wordlist"], "tiny")
-        self.assertEqual(rows[0]["notes"], "lobby router")
-        self.assertTrue(rows[0]["cracked_at"])
-        self.assertNotIn("hash_line", rows[0])
+        self.assertEqual(rows["total"], 1)
+        self.assertEqual(len(rows["rows"]), 1)
+        self.assertEqual(rows["rows"][0]["essid"], "Test")
+        self.assertEqual(rows["rows"][0]["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(rows["rows"][0]["passphrase"], "secret-pass")
+        self.assertEqual(rows["rows"][0]["wordlist"], "tiny")
+        self.assertTrue(rows["rows"][0]["cracked_at"])
+        self.assertNotIn("hash_line", rows["rows"][0])
+        again = self.vault.remember_secret(capture["id"], "different-pass", "other")
+        self.assertEqual(again["passphrase"], "secret-pass")
+        with self.assertRaises(VaultError):
+            self.vault.update_capture(capture["id"], tag="ready")
+        parsed = parse_hash_line(STRONG)
+        parsed["hash"] = parsed["hash"] + "aa"
+        action, replaced = self.vault.keep_best(parsed, "later.hc22000", "/tmp/later", "/tmp/later")
+        self.assertEqual(action, "replaced")
+        self.assertEqual(replaced["tag"], "cracked")
+        self.vault.delete_wordlist(listed["id"])
+        kept = self.vault.list_cracked()
+        self.assertEqual(kept["rows"][0]["passphrase"], "secret-pass")
+        self.assertEqual(kept["rows"][0]["wordlist"], "tiny")
+        page = self.vault.list_captures(limit=1, offset=0)
+        self.assertGreaterEqual(page["total"], 2)
+        self.assertEqual(len(page["rows"]), 1)
+        self.assertNotIn("hash_line", page["rows"][0])
 
     def test_missing_hashcat_marks_the_job_failed(self):
         ingest_many(self.vault, [("net.hc22000", (STRONG + "\n").encode())])
         wordlist = WORDLISTS / "tiny.txt"
         wordlist.write_text("password\n", encoding="utf-8")
         listed = self.vault.add_wordlist("tiny", str(wordlist), wordlist.stat().st_size, 1)
-        capture = self.vault.list_captures()[0]
+        capture = self.vault.list_captures()["rows"][0]
         runner = JobRunner(self.vault)
         runner.attach()
         try:
             runner.enqueue(capture["id"], listed["id"])
             status = ""
             for _ in range(50):
-                job = self.vault.list_jobs()[0]
+                job = self.vault.list_jobs()["rows"][0]
                 status = job["status"]
                 if status in {"failed", "cracked", "exhausted"}:
                     break

@@ -38,17 +38,36 @@ runner = JobRunner(vault)
 app = FastAPI(title="VaultCrack")
 
 
+class _Redact(logging.Filter):
+    """Drop lines that look like a hash or a recovered secret."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.getMessage()
+        if "WPA*" in text or "passphrase=" in text.lower():
+            record.msg = "redacted sensitive record"
+            record.args = ()
+        return True
+
+
 def setup_logging() -> None:
     ensure_runtime_dirs()
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    redact = _Redact()
     stream = logging.StreamHandler()
     stream.setFormatter(formatter)
+    stream.addFilter(redact)
     logger.addHandler(stream)
     try:
-        handle = RotatingFileHandler(LOG_DIR / "vaultcrack.log", maxBytes=1_000_000, backupCount=3)
+        handle = RotatingFileHandler(
+            LOG_DIR / "vaultcrack.log",
+            maxBytes=512_000,
+            backupCount=4,
+            encoding="utf-8",
+        )
         handle.setFormatter(formatter)
+        handle.addFilter(redact)
         logger.addHandler(handle)
     except OSError:
         logger.warning("file logging unavailable")
@@ -66,6 +85,8 @@ def _tools() -> dict:
 
 def _job(row: dict) -> dict:
     data = dict(row)
+    secret = data.pop("recovered", None)
+    data["has_secret"] = bool(secret) or bool(data.get("has_secret"))
     data.pop("wordlist_path", None)
     data.pop("hash_line", None)
     return data
@@ -129,10 +150,16 @@ def tools():
 
 
 @app.get("/api/captures")
-def list_captures(tag: str | None = None):
+def list_captures(tag: str | None = None, q: str | None = None, limit: int = 50, offset: int = 0, hash_only: bool = False):
     _require()
-    rows = vault.list_captures(tag=tag or None)
-    return {"captures": [public_capture(row) for row in rows]}
+    page = vault.list_captures(tag=tag or None, query=q, limit=limit, offset=offset, hash_only=hash_only)
+    return {
+        "captures": [public_capture(row) for row in page["rows"]],
+        "total": page["total"],
+        "limit": page["limit"],
+        "offset": page["offset"],
+        "counts": page["counts"],
+    }
 
 
 @app.get("/api/captures/{capture_id}")
@@ -198,9 +225,10 @@ async def drop(files: list[UploadFile] = File(...)):
 
 
 @app.get("/api/notes")
-def notes(limit: int = 80):
+def notes(limit: int = 80, offset: int = 0):
     _require()
-    return {"notes": vault.list_events(limit)}
+    page = vault.list_events(limit, offset)
+    return {"notes": page["rows"], "total": page["total"], "limit": page["limit"], "offset": page["offset"]}
 
 
 @app.post("/api/notes")
@@ -220,10 +248,19 @@ async def add_note(request: Request):
 
 
 @app.get("/api/cracked")
-def cracked():
+def cracked(limit: int = 50, offset: int = 0):
     _require()
-    entries = vault.list_cracked()
-    return {"count": len(entries), "entries": entries}
+    page = vault.list_cracked(limit, offset)
+    return {"count": page["total"], "entries": page["rows"], "limit": page["limit"], "offset": page["offset"]}
+
+
+@app.patch("/api/cracked/{capture_id}")
+async def patch_cracked(capture_id: int, request: Request):
+    _require()
+    body = await request.json()
+    note = str(body.get("notes") if "notes" in body else body.get("note") or "")
+    saved = vault.set_recovered_note(capture_id, note)
+    return {"note": saved["note"]}
 
 
 @app.get("/api/insights")
@@ -307,9 +344,10 @@ def delete_wordlist(wordlist_id: int):
 
 
 @app.get("/api/jobs")
-def list_jobs():
+def list_jobs(limit: int = 50, offset: int = 0):
     _require()
-    return {"jobs": [_job(row) for row in vault.list_jobs()]}
+    page = vault.list_jobs(limit, offset)
+    return {"jobs": [_job(row) for row in page["rows"]], "total": page["total"], "limit": page["limit"], "offset": page["offset"]}
 
 
 @app.post("/api/jobs")
@@ -347,7 +385,7 @@ def stop_job(job_id: int):
 @app.get("/api/map")
 def map_data():
     _require()
-    captures = [public_capture(row) for row in vault.list_captures() if row.get("lat") is not None]
+    captures = [public_capture(row) for row in vault.list_located()]
     return {"points": vault.list_points(), "captures": captures}
 
 
@@ -397,7 +435,7 @@ async def run_plugins(request: Request):
             raise VaultError("Capture not found.", 404)
         targets = [capture]
     else:
-        targets = [row for row in vault.list_captures() if row.get("tag") != "failed"][:200]
+        targets = vault.captures_for_plugins()
     results = run_on_captures(vault, targets)
     return {"results": results}
 

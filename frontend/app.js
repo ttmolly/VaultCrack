@@ -25,6 +25,8 @@ const LABEL = {
   aborted: "Stopped",
 };
 
+const PAGE = 50;
+
 const state = {
   view: "vault",
   captures: [],
@@ -34,6 +36,8 @@ const state = {
   tools: {},
   filter: "all",
   query: "",
+  offset: { vault: 0, notes: 0, jobs: 0, cracked: 0 },
+  totals: { vault: 0, notes: 0, jobs: 0, cracked: 0 },
   poll: null,
   map: null,
   confirmJob: null,
@@ -132,11 +136,28 @@ function go(name) {
 
 const renderers = { vault: renderVault, cracked: renderCracked, drop: renderDrop, notes: renderNotes, wordlists: renderWordlists, jobs: renderJobs, map: renderMap, plugins: renderPlugins };
 
+function pager(name, total, offset) {
+  if (!total || total <= PAGE) return "";
+  const pages = Math.ceil(total / PAGE);
+  const page = Math.floor(offset / PAGE) + 1;
+  return `<div class="pager">
+    <button type="button" data-page="${name}" data-dir="-1" ${offset <= 0 ? "disabled" : ""}>Prev</button>
+    <span class="mono">${page} / ${pages}</span>
+    <button type="button" data-page="${name}" data-dir="1" ${offset + PAGE >= total ? "disabled" : ""}>Next</button>
+  </div>`;
+}
+
 async function renderVault() {
-  const data = await api("/api/captures");
+  const params = new URLSearchParams({
+    limit: String(PAGE),
+    offset: String(state.offset.vault || 0),
+  });
+  if (state.filter !== "all") params.set("tag", state.filter);
+  if (state.query.trim()) params.set("q", state.query.trim());
+  const data = await api("/api/captures?" + params.toString());
   state.captures = data.captures;
-  const counts = { all: state.captures.length, ready: 0, failed: 0, cracked: 0, priority: 0 };
-  state.captures.forEach((row) => { if (counts[row.tag] !== undefined) counts[row.tag] += 1; });
+  state.totals.vault = data.total;
+  const counts = data.counts || { all: data.total, ready: 0, failed: 0, cracked: 0, priority: 0 };
   const chips = ["all", "ready", "priority", "cracked", "failed"].map((key) =>
     `<button type="button" data-filter="${key}" class="${state.filter === key ? "on" : ""}">${esc(label(key === "all" ? "All" : key))} ${counts[key] || 0}</button>`
   ).join("");
@@ -154,18 +175,33 @@ async function renderVault() {
     <div id="vault-table"></div>`;
   document.getElementById("q").addEventListener("input", (event) => {
     state.query = event.target.value;
-    paintCaptures();
+    state.offset.vault = 0;
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(refreshVaultTable, 250);
   });
   paintCaptures();
 }
 
-function paintCaptures() {
-  const q = state.query.trim().toLowerCase();
-  const rows = state.captures.filter((row) => {
-    if (state.filter !== "all" && row.tag !== state.filter) return false;
-    if (!q) return true;
-    return `${row.essid || ""} ${row.bssid || ""} ${row.filename || ""}`.toLowerCase().includes(q);
+async function refreshVaultTable() {
+  if (state.view !== "vault") return;
+  const params = new URLSearchParams({
+    limit: String(PAGE),
+    offset: String(state.offset.vault || 0),
   });
+  if (state.filter !== "all") params.set("tag", state.filter);
+  if (state.query.trim()) params.set("q", state.query.trim());
+  try {
+    const data = await api("/api/captures?" + params.toString());
+    state.captures = data.captures;
+    state.totals.vault = data.total;
+    paintCaptures();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function paintCaptures() {
+  const rows = state.captures;
   const host = document.getElementById("vault-table");
   if (!host) return;
   if (!rows.length) {
@@ -180,8 +216,8 @@ function paintCaptures() {
       <td><span class="tag ${esc(row.tag)}">${esc(label(row.tag))}</span></td>
       <td class="mono">${esc(row.quality || 0)}</td>
       <td class="mono">${esc(row.tried || 0)}</td>
-      <td>${row.lat == null ? "—" : esc(Number(row.lat).toFixed(4) + ", " + Number(row.lon).toFixed(4))}</td>
-    </tr>`).join("")}</tbody></table></div>`;
+      <td class="mono">${row.lat == null ? "—" : esc(Number(row.lat).toFixed(4) + ", " + Number(row.lon).toFixed(4))}</td>
+    </tr>`).join("")}</tbody></table></div>${pager("vault", state.totals.vault, state.offset.vault || 0)}`;
 }
 
 function formatWhen(iso) {
@@ -207,8 +243,9 @@ async function copyPassphrase(text) {
 }
 
 async function renderCracked() {
-  const data = await api("/api/cracked");
+  const data = await api(`/api/cracked?limit=${PAGE}&offset=${state.offset.cracked || 0}`);
   state.cracked = data.entries;
+  state.totals.cracked = data.count;
   const count = data.count;
   if (!count) {
     view.innerHTML = `
@@ -218,27 +255,28 @@ async function renderCracked() {
   }
   view.innerHTML = `
     <p class="count-line"><b>${count}</b> cracked</p>
-    <div class="stack">${data.entries.map((row) => {
-      const name = row.essid || "(hidden)";
-      const phrase = row.passphrase
-        ? `<code class="mono pass">${esc(row.passphrase)}</code><button type="button" data-copy="${row.capture_id}">Copy</button>`
-        : `<code class="mono pass muted">No passphrase stored</code>`;
-      return `<article class="card">
-        <div class="crack-head">
-          <div>
-            <h2>${esc(name)}</h2>
-            <p class="mono">${esc(row.bssid || "—")}</p>
-          </div>
-          <button type="button" data-open="${row.capture_id}">Open capture</button>
-        </div>
-        <div class="pass-row">${phrase}</div>
-        <p class="fine">${esc(row.wordlist || "Wordlist unknown")} · ${esc(formatWhen(row.cracked_at))}</p>
-        <form class="note-row" data-crack-note="${row.capture_id}">
-          <input name="notes" maxlength="280" placeholder="Short note" value="${esc(row.notes || "")}">
-          <button type="submit">Save note</button>
-        </form>
-      </article>`;
-    }).join("")}</div>`;
+    <div class="table-wrap"><table>
+      <thead><tr><th>ESSID</th><th>BSSID</th><th>Passphrase</th><th>Wordlist</th><th>When</th><th>Note</th></tr></thead>
+      <tbody>${data.entries.map((row) => {
+        const phrase = row.passphrase
+          ? `<span class="mono">${esc(row.passphrase)}</span> <button type="button" data-copy="${row.capture_id}">Copy</button>`
+          : `<span class="muted">Not stored</span>`;
+        return `<tr>
+          <td><button type="button" class="linkish" data-open="${row.capture_id}">${esc(row.essid || "(hidden)")}</button></td>
+          <td class="mono">${esc(row.bssid || "—")}</td>
+          <td>${phrase}</td>
+          <td>${esc(row.wordlist || "—")}</td>
+          <td class="mono">${esc(formatWhen(row.cracked_at))}</td>
+          <td>
+            <form class="note-row" data-crack-note="${row.capture_id}">
+              <input name="notes" maxlength="280" placeholder="Short note" value="${esc(row.notes || "")}">
+              <button type="submit">Save</button>
+            </form>
+          </td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table></div>
+    ${pager("cracked", count, state.offset.cracked || 0)}`;
 }
 
 function renderDrop() {
@@ -276,7 +314,11 @@ async function uploadFiles(fileList) {
 }
 
 async function renderNotes() {
-  const [notes, insights] = await Promise.all([api("/api/notes"), api("/api/insights")]);
+  const [notes, insights] = await Promise.all([
+    api(`/api/notes?limit=${PAGE}&offset=${state.offset.notes || 0}`),
+    api("/api/insights"),
+  ]);
+  state.totals.notes = notes.total || notes.notes.length;
   const patterns = insights.essid_patterns.map((row) =>
     `<tr><td>${esc(row.pattern)}</td><td class="mono">${esc(row.count)}</td></tr>`
   ).join("");
@@ -302,7 +344,7 @@ async function renderNotes() {
           </select>
           <button class="primary" type="submit">Save note</button>
         </form>
-        <div class="stack">${feed || `<p class="empty">No notes yet.</p>`}</div>
+        <div class="stack">${feed || `<p class="empty">No notes yet.</p>`}${pager("notes", state.totals.notes, state.offset.notes || 0)}</div>
       </section>
       <section class="stack">
         <div class="card">
@@ -368,9 +410,9 @@ async function paintWordlists() {
 }
 
 async function renderJobs() {
-  if (!state.captures.length) state.captures = (await api("/api/captures")).captures;
   if (!state.wordlists.length) state.wordlists = (await api("/api/wordlists")).wordlists;
-  const ready = state.captures.filter((row) => row.has_hash);
+  const choices = await api("/api/captures?hash_only=1&limit=50");
+  const ready = choices.captures.filter((row) => row.has_hash);
   view.innerHTML = `
     <p class="note">Runs hashcat in dictionary mode on a hash already in the vault. Pause writes a session file so Resume works after the app closes. Only test networks you are allowed to test.</p>
     ${state.tools.hashcat ? "" : `<p class="note failed">hashcat is not on PATH. Jobs will be recorded and marked failed until you install it.</p>`}
@@ -386,8 +428,9 @@ async function renderJobs() {
 }
 
 async function paintJobs() {
-  const data = await api("/api/jobs");
+  const data = await api(`/api/jobs?limit=${PAGE}&offset=${state.offset.jobs || 0}`);
   state.jobs = data.jobs;
+  state.totals.jobs = data.total || data.jobs.length;
   const live = state.jobs.some((job) => ["queued", "running", "pausing"].includes(job.status));
   document.getElementById("live-dot").hidden = !live;
   const host = document.getElementById("job-table");
@@ -407,17 +450,16 @@ async function paintJobs() {
       if (["paused", "interrupted", "aborted"].includes(job.status)) {
         actions.push(`<button type="button" data-job="resume" data-id="${job.id}">Resume</button>`);
       }
-      const extra = job.recovered ? `<div class="mono">recovered</div>` : (job.error ? `<div class="mono">${esc(job.error.split("\n")[0])}</div>` : "");
-      const secret = job.recovered ? `<div class="mono">${esc(job.recovered)}</div>` : "";
+      const extra = job.has_secret ? `<div class="mono">see Cracked</div>` : (job.error ? `<div class="mono">${esc(job.error.split("\n")[0])}</div>` : "");
       return `<tr>
         <td>${esc(job.essid || "(hidden)")}<div class="mono">${esc(job.bssid || "")}</div></td>
         <td>${esc(job.wordlist)}</td>
-        <td><span class="tag ${esc(job.status)}">${esc(label(job.status))}</span>${extra}${secret}</td>
+        <td><span class="tag ${esc(job.status)}">${esc(label(job.status))}</span>${extra}</td>
         <td><div class="bar"><span style="width:${Math.max(0, Math.min(100, Number(job.progress) || 0))}%"></span></div>
           <div class="mono">${esc(job.speed || "")} ${esc(job.eta || "")}</div></td>
         <td class="toolbar">${actions.join("")}</td>
       </tr>`;
-    }).join("")}</tbody></table></div>`;
+    }).join("")}</tbody></table></div>${pager("jobs", state.totals.jobs, state.offset.jobs || 0)}`;
 }
 
 function startPoll() {
@@ -583,8 +625,15 @@ view.addEventListener("click", async (event) => {
   const filter = event.target.closest("[data-filter]");
   if (filter) {
     state.filter = filter.dataset.filter;
-    document.querySelectorAll("[data-filter]").forEach((button) => button.classList.toggle("on", button === filter));
-    paintCaptures();
+    state.offset.vault = 0;
+    renderVault();
+    return;
+  }
+  const pageBtn = event.target.closest("[data-page]");
+  if (pageBtn && !pageBtn.disabled) {
+    const name = pageBtn.dataset.page;
+    state.offset[name] = Math.max(0, (state.offset[name] || 0) + Number(pageBtn.dataset.dir) * PAGE);
+    renderers[name]();
     return;
   }
   const open = event.target.closest("[data-open]");
@@ -659,7 +708,7 @@ view.addEventListener("submit", async (event) => {
   if (form.dataset.crackNote) {
     event.preventDefault();
     try {
-      await api(`/api/captures/${form.dataset.crackNote}`, { method: "PATCH", body: { notes: form.notes.value } });
+      await api(`/api/cracked/${form.dataset.crackNote}`, { method: "PATCH", body: { notes: form.notes.value } });
       const entry = state.cracked.find((row) => String(row.capture_id) === form.dataset.crackNote);
       if (entry) entry.notes = form.notes.value;
       toast("Note saved");

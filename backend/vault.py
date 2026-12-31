@@ -10,6 +10,7 @@ import os
 import secrets
 import threading
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import sqlcipher3
@@ -101,10 +102,27 @@ CREATE TABLE IF NOT EXISTS map_points (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
-CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
-CREATE INDEX IF NOT EXISTS idx_attempts_capture ON attempts(capture_id);
+CREATE INDEX IF NOT EXISTS idx_events_capture ON events(capture_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_capture ON jobs(capture_id, status);
+CREATE INDEX IF NOT EXISTS idx_attempts_capture ON attempts(capture_id, wordlist_id, status);
 CREATE INDEX IF NOT EXISTS idx_points_bssid ON map_points(bssid);
+CREATE INDEX IF NOT EXISTS idx_captures_tag ON captures(tag, updated_at);
+CREATE INDEX IF NOT EXISTS idx_captures_bssid ON captures(bssid);
+
+CREATE TABLE IF NOT EXISTS recovered (
+    capture_id INTEGER PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,
+    passphrase TEXT NOT NULL,
+    wordlist_name TEXT NOT NULL DEFAULT '',
+    cracked_at TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_recovered_at ON recovered(cracked_at);
 """
+
+SCHEMA_VERSION = 2
+PAGE_CAP = 100
 
 EDITABLE_TAGS = {"ready", "priority", "cracked", "ignore", "failed"}
 ACTIVE_JOB = ("queued", "running", "pausing")
@@ -129,7 +147,27 @@ def _quiet_c_stderr():
     return _Quiet()
 
 
+def page_bounds(limit, offset, default: int = 50) -> tuple[int, int]:
+    try:
+        size = int(limit)
+    except (TypeError, ValueError):
+        size = default
+    try:
+        start = int(offset)
+    except (TypeError, ValueError):
+        start = 0
+    return max(1, min(size, PAGE_CAP)), max(0, start)
+
+
+def _like(text: str | None) -> str | None:
+    cleaned = (text or "").replace("%", "").replace("_", "").strip()[:80]
+    if not cleaned:
+        return None
+    return f"%{cleaned}%"
+
+
 def utcnow() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
@@ -145,6 +183,7 @@ class Vault:
         self.path = path or DB_PATH
         self.conn = None
         self._guard = threading.RLock()
+        self._txn = 0
 
     def exists(self) -> bool:
         return self.path.exists() and self.path.stat().st_size > 0
@@ -172,15 +211,13 @@ class Vault:
                     conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
                     conn.execute("PRAGMA foreign_keys = ON")
                     conn.row_factory = sqlcipher3.Row
-                    if create:
-                        self._migrate(conn)
-                    else:
-                        version = conn.execute("PRAGMA user_version").fetchone()[0]
-                        if version == 0:
-                            raise VaultError("Wrong password. The vault stays locked.", 401)
-                        if version != 1:
-                            raise VaultError(f"Unsupported vault version {version}.", 500)
-                        conn.execute("SELECT COUNT(*) FROM captures").fetchone()
+                    version = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if not create and version == 0:
+                        raise VaultError("Wrong password. The vault stays locked.", 401)
+                    if version > SCHEMA_VERSION:
+                        raise VaultError(f"Unsupported vault version {version}.", 500)
+                    self._migrate(conn)
+                    conn.execute("SELECT COUNT(*) FROM captures").fetchone()
             except VaultError:
                 conn.close()
                 if create and self.path.exists():
@@ -215,16 +252,68 @@ class Vault:
 
     def _migrate(self, conn) -> None:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            conn.executescript(SCHEMA)
-            conn.execute("PRAGMA user_version = 1")
-            conn.commit()
-        elif version != 1:
+        if version > SCHEMA_VERSION:
             raise VaultError(f"Unsupported vault version {version}.", 500)
+        if version < SCHEMA_VERSION:
+            conn.executescript(SCHEMA)
+            if version >= 1:
+                self._backfill_recovered(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+
+    def _backfill_recovered(self, conn) -> None:
+        """Copy passphrases off job rows so deleting a wordlist cannot drop them."""
+        conn.execute(
+            """
+            INSERT INTO recovered (capture_id, passphrase, wordlist_name, cracked_at, note)
+            SELECT c.id,
+                   j.recovered,
+                   COALESCE(w.name, ''),
+                   COALESCE(j.finished_at, j.updated_at, c.updated_at),
+                   ''
+            FROM captures c
+            JOIN jobs j ON j.id = (
+                SELECT j2.id FROM jobs j2
+                WHERE j2.capture_id = c.id
+                  AND j2.status = 'cracked'
+                  AND j2.recovered IS NOT NULL
+                  AND j2.recovered != ''
+                ORDER BY j2.finished_at DESC, j2.id DESC
+                LIMIT 1
+            )
+            LEFT JOIN wordlists w ON w.id = j.wordlist_id
+            WHERE c.tag = 'cracked'
+            ON CONFLICT(capture_id) DO NOTHING
+            """
+        )
 
     def _require(self) -> None:
         if self.conn is None:
             raise VaultError("Vault is locked.", 423)
+
+    def _commit(self) -> None:
+        if self._txn == 0:
+            self.conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Batch writes. Inner vault calls do not commit until the outermost block ends."""
+        with self._guard:
+            self._require()
+            outer = self._txn == 0
+            if outer:
+                self.conn.execute("BEGIN IMMEDIATE")
+            self._txn += 1
+            try:
+                yield
+                if outer:
+                    self.conn.commit()
+            except Exception:
+                if outer:
+                    self.conn.rollback()
+                raise
+            finally:
+                self._txn -= 1
 
     def _one(self, sql: str, args=()):
         row = self.conn.execute(sql, args).fetchone()
@@ -241,23 +330,25 @@ class Vault:
                 "INSERT INTO events (capture_id, kind, message, created_at) VALUES (?, ?, ?, ?)",
                 (capture_id, kind, message[:2000], now),
             )
-            self.conn.commit()
+            self._commit()
             return {"id": cur.lastrowid, "capture_id": capture_id, "kind": kind, "message": message[:2000], "created_at": now}
 
-    def list_events(self, limit: int = 80) -> list[dict]:
+    def list_events(self, limit: int = 80, offset: int = 0) -> dict:
         with self._guard:
             self._require()
-            limit = max(1, min(int(limit), 300))
-            return self._all(
+            limit, offset = page_bounds(limit, offset, default=80)
+            total = self._one("SELECT COUNT(*) AS n FROM events")["n"]
+            rows = self._all(
                 """
-                SELECT e.*, c.essid, c.bssid
+                SELECT e.id, e.capture_id, e.kind, e.message, e.created_at, c.essid, c.bssid
                 FROM events e
                 LEFT JOIN captures c ON c.id = e.capture_id
                 ORDER BY e.id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (limit,),
+                (limit, offset),
             )
+            return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
     def find_network(self, bssid: str, essid: str):
         with self._guard:
@@ -314,7 +405,7 @@ class Vault:
                     now,
                 ),
             )
-            self.conn.commit()
+            self._commit()
             return self._one("SELECT * FROM captures WHERE id = ?", (cur.lastrowid,))
 
     def update_capture(self, capture_id: int, **fields) -> dict:
@@ -329,8 +420,11 @@ class Vault:
                 raise VaultError("Unsupported capture field.")
             if "tag" in fields and fields["tag"] not in EDITABLE_TAGS and fields["tag"] != "duplicate-skipped":
                 raise VaultError("Unknown tag.", 400)
-            if not self._one("SELECT id FROM captures WHERE id = ?", (capture_id,)):
+            current = self._one("SELECT id, tag FROM captures WHERE id = ?", (capture_id,))
+            if not current:
                 raise VaultError("Capture not found.", 404)
+            if current["tag"] == "cracked" and fields.get("tag") not in (None, "cracked"):
+                raise VaultError("A recovered handshake stays cracked.", 409)
             fields["updated_at"] = utcnow()
             keys = list(fields)
             assignments = ", ".join(f"{key} = ?" for key in keys)
@@ -338,7 +432,7 @@ class Vault:
                 f"UPDATE captures SET {assignments} WHERE id = ?",
                 [fields[key] for key in keys] + [capture_id],
             )
-            self.conn.commit()
+            self._commit()
             return self._one("SELECT * FROM captures WHERE id = ?", (capture_id,))
 
     def keep_best(self, parsed: dict, filename: str, stored_path: str, hash_path: str) -> tuple[str, dict]:
@@ -364,7 +458,10 @@ class Vault:
                 return "skipped", current
             if not better_capture(parsed, current):
                 return "skipped", current
-            tag = current["tag"] if current["tag"] == "cracked" else "ready"
+            # A recovered network keeps its tag. The passphrase lives in `recovered`.
+            tag = "cracked" if current["tag"] == "cracked" else current["tag"]
+            if tag not in {"ready", "priority", "cracked", "ignore"}:
+                tag = "ready"
             row = self.update_capture(
                 current["id"],
                 filename=filename,
@@ -378,23 +475,64 @@ class Vault:
             )
             return "replaced", row
 
-    def list_captures(self, tag: str | None = None) -> list[dict]:
+    def list_captures(self, tag: str | None = None, query: str | None = None, limit: int = 50, offset: int = 0, hash_only: bool = False) -> dict:
+        """One page of captures. Hash lines stay out of this query."""
         with self._guard:
             self._require()
-            sql = """
-                SELECT c.*,
-                    (SELECT COUNT(*) FROM attempts a
-                     WHERE a.capture_id = c.id
-                       AND a.status IN ('exhausted','cracked','aborted','running','paused','interrupted','failed')
-                    ) AS tried
-                FROM captures c
-            """
-            args: tuple = ()
+            limit, offset = page_bounds(limit, offset)
+            where = []
+            args: list = []
             if tag:
-                sql += " WHERE c.tag = ?"
-                args = (tag,)
-            sql += " ORDER BY c.updated_at DESC, c.id DESC"
-            return self._all(sql, args)
+                where.append("c.tag = ?")
+                args.append(tag)
+            if hash_only:
+                where.append("c.hash_line IS NOT NULL AND c.hash_line != '' AND c.tag NOT IN ('failed', 'cracked')")
+            needle = _like(query)
+            if needle:
+                where.append("(c.essid LIKE ? OR c.bssid LIKE ? OR c.filename LIKE ?)")
+                args.extend((needle, needle, needle))
+            clause = (" WHERE " + " AND ".join(where)) if where else ""
+            total = self._one(f"SELECT COUNT(*) AS n FROM captures c{clause}", args)["n"]
+            rows = self._all(
+                f"""
+                SELECT c.id, c.filename, c.bssid, c.essid, c.tag, c.quality,
+                       c.lat, c.lon, c.signal, c.notes, c.created_at, c.updated_at,
+                       CASE WHEN c.hash_line IS NOT NULL AND c.hash_line != '' THEN 1 ELSE 0 END AS has_hash,
+                       (SELECT COUNT(*) FROM attempts a
+                         WHERE a.capture_id = c.id
+                           AND a.status IN ('exhausted','cracked','aborted','running','paused','interrupted','failed')
+                       ) AS tried
+                FROM captures c
+                {clause}
+                ORDER BY c.updated_at DESC, c.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*args, limit, offset],
+            )
+            counts = self.capture_counts()
+            return {"rows": rows, "total": total, "limit": limit, "offset": offset, "counts": counts}
+
+    def capture_counts(self) -> dict:
+        with self._guard:
+            self._require()
+            row = self._one(
+            """
+            SELECT
+                COUNT(*) AS all_n,
+                SUM(tag = 'ready') AS ready,
+                SUM(tag = 'failed') AS failed,
+                SUM(tag = 'cracked') AS cracked,
+                SUM(tag = 'priority') AS priority
+            FROM captures
+            """
+        ) or {}
+        return {
+            "all": int(row.get("all_n") or 0),
+            "ready": int(row.get("ready") or 0),
+            "failed": int(row.get("failed") or 0),
+            "cracked": int(row.get("cracked") or 0),
+            "priority": int(row.get("priority") or 0),
+        }
 
     def get_capture(self, capture_id: int):
         with self._guard:
@@ -430,7 +568,7 @@ class Vault:
             if not row:
                 raise VaultError("Capture not found.", 404)
             self.conn.execute("DELETE FROM captures WHERE id = ?", (capture_id,))
-            self.conn.commit()
+            self._commit()
             return row
 
     def add_wordlist(self, name: str, path: str, size_bytes: int, line_count: int | None) -> dict:
@@ -444,7 +582,7 @@ class Vault:
                     """,
                     (name[:160], path, int(size_bytes), line_count, utcnow()),
                 )
-                self.conn.commit()
+                self._commit()
             except sqlcipher3.IntegrityError:
                 raise VaultError("That wordlist path is already registered.", 409)
             return self._one("SELECT * FROM wordlists WHERE id = ?", (cur.lastrowid,))
@@ -461,7 +599,7 @@ class Vault:
                 f"UPDATE wordlists SET {assignments} WHERE id = ?",
                 list(fields.values()) + [wordlist_id],
             )
-            self.conn.commit()
+            self._commit()
 
     def list_wordlists(self) -> list[dict]:
         with self._guard:
@@ -473,6 +611,7 @@ class Vault:
                     (SELECT COUNT(*) FROM attempts a WHERE a.wordlist_id = w.id AND a.status = 'cracked') AS cracked
                 FROM wordlists w
                 ORDER BY w.name
+                LIMIT 500
                 """
             )
 
@@ -488,7 +627,7 @@ class Vault:
             if not row:
                 raise VaultError("Wordlist not found.", 404)
             self.conn.execute("DELETE FROM wordlists WHERE id = ?", (wordlist_id,))
-            self.conn.commit()
+            self._commit()
             return row
 
     def prior_finished_attempt(self, capture_id: int, wordlist_id: int) -> bool:
@@ -540,7 +679,7 @@ class Vault:
                 """,
                 (capture_id, wordlist_id, job_id, now),
             )
-            self.conn.commit()
+            self._commit()
             return self._one("SELECT * FROM jobs WHERE id = ?", (job_id,))
 
     def update_job(self, job_id: int, **fields) -> None:
@@ -553,6 +692,14 @@ class Vault:
             fields = {key: value for key, value in fields.items() if key in allowed}
             if not fields:
                 return
+            current = self._one("SELECT status, recovered FROM jobs WHERE id = ?", (job_id,))
+            stored = (current or {}).get("recovered") or ""
+            if stored and "recovered" in fields and fields.get("recovered") != stored:
+                fields.pop("recovered", None)
+            if current and current.get("status") == "cracked" and stored and fields.get("status") not in (None, "cracked"):
+                fields.pop("status", None)
+            if not any(key != "updated_at" for key in fields):
+                return
             fields["updated_at"] = utcnow()
             keys = list(fields)
             assignments = ", ".join(f"{key} = ?" for key in keys)
@@ -560,13 +707,13 @@ class Vault:
                 f"UPDATE jobs SET {assignments} WHERE id = ?",
                 [fields[key] for key in keys] + [job_id],
             )
-            self.conn.commit()
+            self._commit()
 
     def record_attempt_status(self, job_id: int, status: str) -> None:
         with self._guard:
             self._require()
             self.conn.execute("UPDATE attempts SET status = ? WHERE job_id = ?", (status, job_id))
-            self.conn.commit()
+            self._commit()
 
     def get_job(self, job_id: int):
         with self._guard:
@@ -582,10 +729,79 @@ class Vault:
                 (job_id,),
             )
 
-    def list_cracked(self) -> list[dict]:
-        """Handshakes tagged cracked, with the job that recovered the passphrase."""
+    def has_secret(self, capture_id: int) -> bool:
         with self._guard:
             self._require()
+            row = self._one(
+                "SELECT capture_id FROM recovered WHERE capture_id = ? AND passphrase != ''",
+                (capture_id,),
+            )
+            return row is not None
+
+    def remember_secret(self, capture_id: int, passphrase: str, wordlist_name: str = "") -> dict:
+        """Store a recovered passphrase once. A later job cannot replace it."""
+        with self._guard:
+            self._require()
+            phrase = (passphrase or "").strip()
+            if not phrase:
+                raise VaultError("No passphrase to store.")
+            capture = self._one("SELECT id, tag FROM captures WHERE id = ?", (capture_id,))
+            if not capture:
+                raise VaultError("Capture not found.", 404)
+            existing = self._one("SELECT * FROM recovered WHERE capture_id = ?", (capture_id,))
+            now = utcnow()
+            if existing and existing.get("passphrase"):
+                if capture["tag"] != "cracked":
+                    self.conn.execute(
+                        "UPDATE captures SET tag = 'cracked', updated_at = ? WHERE id = ?",
+                        (now, capture_id),
+                    )
+                    self._commit()
+                return existing
+            self.conn.execute(
+                """
+                INSERT INTO recovered (capture_id, passphrase, wordlist_name, cracked_at, note)
+                VALUES (?, ?, ?, ?, '')
+                ON CONFLICT(capture_id) DO NOTHING
+                """,
+                (capture_id, phrase, (wordlist_name or "")[:160], now),
+            )
+            self.conn.execute(
+                "UPDATE captures SET tag = 'cracked', updated_at = ? WHERE id = ?",
+                (now, capture_id),
+            )
+            self._commit()
+            return self._one("SELECT * FROM recovered WHERE capture_id = ?", (capture_id,))
+
+    def set_recovered_note(self, capture_id: int, note: str) -> dict:
+        with self._guard:
+            self._require()
+            capture = self._one("SELECT id, tag FROM captures WHERE id = ?", (capture_id,))
+            if not capture or capture["tag"] != "cracked":
+                raise VaultError("That handshake is not recovered.", 404)
+            text = (note or "")[:280]
+            existing = self._one("SELECT capture_id FROM recovered WHERE capture_id = ?", (capture_id,))
+            if existing:
+                self.conn.execute(
+                    "UPDATE recovered SET note = ? WHERE capture_id = ?",
+                    (text, capture_id),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE captures SET notes = ?, updated_at = ? WHERE id = ?",
+                    (text, utcnow(), capture_id),
+                )
+            self._commit()
+            return {"note": text}
+
+    def list_cracked(self, limit: int = 50, offset: int = 0) -> dict:
+        """Recovered handshakes only. The passphrase comes from the recovered table, not the job."""
+        with self._guard:
+            self._require()
+            limit, offset = page_bounds(limit, offset)
+            total = self._one(
+                "SELECT COUNT(*) AS n FROM captures WHERE tag = 'cracked'"
+            )["n"]
             rows = self._all(
                 """
                 SELECT
@@ -593,47 +809,46 @@ class Vault:
                     c.essid,
                     c.bssid,
                     c.filename,
-                    c.notes,
-                    c.updated_at,
-                    j.recovered AS passphrase,
-                    j.finished_at AS cracked_at,
-                    w.name AS wordlist
+                    COALESCE(NULLIF(r.note, ''), c.notes, '') AS notes,
+                    COALESCE(r.passphrase, '') AS passphrase,
+                    COALESCE(r.wordlist_name, '') AS wordlist,
+                    COALESCE(r.cracked_at, c.updated_at) AS cracked_at
                 FROM captures c
-                LEFT JOIN jobs j ON j.id = (
-                    SELECT j2.id FROM jobs j2
-                    WHERE j2.capture_id = c.id AND j2.status = 'cracked'
-                    ORDER BY CASE WHEN j2.recovered IS NOT NULL AND j2.recovered != '' THEN 1 ELSE 0 END DESC,
-                             j2.finished_at DESC,
-                             j2.id DESC
-                    LIMIT 1
-                )
-                LEFT JOIN wordlists w ON w.id = j.wordlist_id
+                LEFT JOIN recovered r ON r.capture_id = c.id
                 WHERE c.tag = 'cracked'
-                ORDER BY COALESCE(j.finished_at, c.updated_at) DESC, c.id DESC
-                """
+                ORDER BY COALESCE(r.cracked_at, c.updated_at) DESC, c.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
             )
             for row in rows:
-                if not row.get("cracked_at"):
-                    row["cracked_at"] = row.get("updated_at")
+                row["essid"] = row.get("essid") or ""
                 row["passphrase"] = row.get("passphrase") or ""
                 row["wordlist"] = row.get("wordlist") or ""
-                row["essid"] = row.get("essid") or ""
                 row["notes"] = row.get("notes") or ""
-            return rows
+            return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
-    def list_jobs(self) -> list[dict]:
+    def list_jobs(self, limit: int = 50, offset: int = 0) -> dict:
         with self._guard:
             self._require()
-            return self._all(
+            limit, offset = page_bounds(limit, offset)
+            total = self._one("SELECT COUNT(*) AS n FROM jobs")["n"]
+            rows = self._all(
                 """
-                SELECT j.*, c.essid, c.bssid, c.filename, w.name AS wordlist
+                SELECT j.id, j.capture_id, j.wordlist_id, j.session_name, j.status,
+                       j.resume, j.progress, j.speed, j.eta, j.error, j.started_at,
+                       j.updated_at, j.finished_at,
+                       CASE WHEN j.recovered IS NOT NULL AND j.recovered != '' THEN 1 ELSE 0 END AS has_secret,
+                       c.essid, c.bssid, c.filename, w.name AS wordlist
                 FROM jobs j
                 JOIN captures c ON c.id = j.capture_id
                 JOIN wordlists w ON w.id = j.wordlist_id
                 ORDER BY j.id DESC
-                LIMIT 200
-                """
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
             )
+            return {"rows": rows, "total": total, "limit": limit, "offset": offset}
 
     def next_queued_job(self):
         with self._guard:
@@ -671,7 +886,7 @@ class Vault:
                   AND status IN ('running', 'pausing', 'queued')
                 """
             )
-            self.conn.commit()
+            self._commit()
             return cur.rowcount
 
     def add_points(self, points: list[dict], source: str) -> dict:
@@ -729,19 +944,26 @@ class Vault:
                             "UPDATE captures SET lat = ?, lon = ?, signal = ?, updated_at = ? WHERE id = ?",
                             (point["lat"], point["lon"], point.get("signal"), now, capture_id),
                         )
-            self.conn.commit()
+            self._commit()
             return {"imported": imported, "linked": linked}
 
     def list_points(self) -> list[dict]:
         with self._guard:
             self._require()
-            return self._all("SELECT * FROM map_points ORDER BY id DESC LIMIT 20000")
+            return self._all(
+                """
+                SELECT id, bssid, essid, lat, lon, signal
+                FROM map_points
+                ORDER BY id DESC
+                LIMIT 8000
+                """
+            )
 
     def delete_point(self, point_id: int) -> None:
         with self._guard:
             self._require()
             cur = self.conn.execute("DELETE FROM map_points WHERE id = ?", (point_id,))
-            self.conn.commit()
+            self._commit()
             if cur.rowcount == 0:
                 raise VaultError("Map point not found.", 404)
 
@@ -749,8 +971,40 @@ class Vault:
         with self._guard:
             self._require()
             cur = self.conn.execute("DELETE FROM map_points")
-            self.conn.commit()
+            self._commit()
             return cur.rowcount
+
+    def list_located(self, limit: int = 1500) -> list[dict]:
+        with self._guard:
+            self._require()
+            size = max(1, min(int(limit), 2000))
+            return self._all(
+                """
+                SELECT id, filename, bssid, essid, tag, quality, lat, lon, signal,
+                       CASE WHEN hash_line IS NOT NULL AND hash_line != '' THEN 1 ELSE 0 END AS has_hash
+                FROM captures
+                WHERE lat IS NOT NULL AND lon IS NOT NULL AND tag != 'failed'
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (size,),
+            )
+
+    def captures_for_plugins(self, limit: int = 200) -> list[dict]:
+        with self._guard:
+            self._require()
+            size = max(1, min(int(limit), 200))
+            return self._all(
+                """
+                SELECT id, filename, bssid, essid, tag, hash_line, quality, hash_type,
+                       lat, lon, signal, notes
+                FROM captures
+                WHERE tag != 'failed'
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (size,),
+            )
 
     def insights(self) -> dict:
         with self._guard:
@@ -769,7 +1023,9 @@ class Vault:
             running = self._one(
                 "SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued', 'running', 'pausing')"
             )
-            essids = self._all("SELECT essid FROM captures WHERE tag != 'failed'")
+            essids = self._all(
+                "SELECT essid FROM captures WHERE tag != 'failed' ORDER BY id DESC LIMIT 8000"
+            )
             patterns = Counter(classify_essid(row["essid"] or "") for row in essids)
             board = self._all(
                 """
@@ -788,6 +1044,8 @@ class Vault:
                 """
                 SELECT wordlist_id, started_at, finished_at FROM jobs
                 WHERE status = 'cracked' AND started_at IS NOT NULL AND finished_at IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 500
                 """
             ):
                 try:
@@ -819,11 +1077,12 @@ class Vault:
                 JOIN captures c ON c.id = a.capture_id
                 WHERE a.status = 'exhausted'
                 ORDER BY w.name, c.essid
+                LIMIT 400
                 """
             ):
                 grouped.setdefault(row["wordlist"], [])
                 label = row["essid"] or "(hidden)"
-                if label not in grouped[row["wordlist"]]:
+                if label not in grouped[row["wordlist"]] and len(grouped[row["wordlist"]]) < 12:
                     grouped[row["wordlist"]].append(label)
             return {
                 "totals": {
@@ -848,11 +1107,11 @@ class Vault:
 
 def public_capture(row: dict, include_hash: bool = False) -> dict:
     data = dict(row)
-    data["has_hash"] = bool(data.get("hash_line"))
+    data["has_hash"] = bool(data.get("hash_line")) or bool(data.get("has_hash"))
     if not include_hash:
         data.pop("hash_line", None)
-    data.pop("stored_path", None)
-    data.pop("hash_path", None)
+    for secret in ("stored_path", "hash_path", "passphrase", "recovered"):
+        data.pop(secret, None)
     return data
 
 
